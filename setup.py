@@ -33,7 +33,7 @@ setup(
     long_description_content_type="text/markdown",
     packages=find_packages(exclude=("tests", "tests.*")),
     # PEP 561
-    package_data={"bugtracking": ["py.typed", "SETUP_CHECKLIST.md"]},
+    package_data={"bugtracking": ["py.typed"]},
     zip_safe=False,
     license_expression="MIT",
     python_requires=">=3.7",

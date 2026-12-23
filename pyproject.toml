@@ -315,7 +315,6 @@ module = [
     "tests",
     "tests.conftest",
     "tests.profiler.*",
-    "tests.test_agent_hint",
     "tests.test_ai_monitoring",
     "tests.test_api",
     "tests.test_attributes",

@@ -222,3 +222,30 @@ def test_dsn_from_env(server, monkeypatch):
     bugtracking.capture_message("from env")
     _flush()
     assert json.loads(server.ingest()[0]["body"])["environment"] == "qa"
+
+
+def test_rejected_key_is_reported_once_on_stderr(capsys):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(401)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        bugtracking.init(dsn="http://%s@127.0.0.1:%d/42" % (KEY, httpd.server_port))
+        bugtracking.capture_message("first")
+        bugtracking.capture_message("second")
+        _flush()
+    finally:
+        bugtracking.get_client().close()
+        httpd.shutdown()
+        httpd.server_close()
+
+    err = capsys.readouterr().err
+    assert err.count("AppRadar rejected the API key (HTTP 401)") == 1
+    assert KEY not in err

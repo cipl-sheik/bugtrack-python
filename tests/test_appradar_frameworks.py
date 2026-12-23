@@ -53,7 +53,8 @@ def test_flask(server):
     assert event["exception"]["type"] == "ValueError"
     assert event["exception"]["message"] == "flask boom"
     assert event["environment"] == "local"
-    assert event["sdk"]["name"].startswith("ciplnew.bugtracking.python")
+    assert event["framework"] == "flask"
+    assert event["sdk"]["name"] == "ciplnew.bugtracking.python.flask"
     assert event["request"]["url"].endswith("/boom")
 
 
@@ -79,7 +80,8 @@ def test_fastapi(server):
     (event,) = _events(server)
     assert event["exception"]["type"] == "ValueError"
     assert event["exception"]["message"] == "fastapi boom"
-    assert event["sdk"]["name"].startswith("ciplnew.bugtracking.python.")
+    assert event["framework"] == "fastapi"
+    assert event["sdk"]["name"] == "ciplnew.bugtracking.python.fastapi"
     assert event["request"]["url"].endswith("/boom")
 
 
@@ -129,6 +131,7 @@ def test_django(server, tmp_path):
     (event,) = _events(server)
     assert event["exception"]["type"] == "ValueError"
     assert event["exception"]["message"] == "django boom"
+    assert event["framework"] == "django"
     assert event["sdk"]["name"] == "ciplnew.bugtracking.python.django"
 
 
@@ -154,6 +157,10 @@ def test_plain_script_uncaught_exception(server, tmp_path):
     assert event["exception"]["type"] == "RuntimeError"
     assert event["exception"]["function"] == "job"
     assert event["level"] in ("error", "fatal")
+    # Framework packages are installed in the test environment, but a plain
+    # script is not a framework app.
+    assert "framework" not in event
+    assert event["sdk"]["name"] == "ciplnew.bugtracking.python"
 
 
 def test_dotenv_file(server, tmp_path, monkeypatch):
