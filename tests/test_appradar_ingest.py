@@ -92,8 +92,8 @@ def test_exception_is_sent_as_ingest_json(server):
     assert body["release"] == "demo@1.2.3"
     assert body["platform"] == "python"
     assert body["sdk"]["name"].startswith("ciplnew.bugtracking.python")
-    assert body["stacktrace"][-1]["function"] == "handler"
-    assert body["stacktrace"][-1]["context_line"].strip() == "return 1 / 0"
+    assert body["stacktrace"][0]["function"] == "handler"
+    assert body["stacktrace"][0]["context_line"].strip() == "return 1 / 0"
 
 
 def test_message_event(server):
@@ -139,7 +139,7 @@ def test_limits_are_enforced(server):
     body = json.loads(server.ingest()[0]["body"])
     assert len(body["exception"]["message"]) <= MAX_EXCEPTION_MESSAGE
     assert len(body["stacktrace"]) <= MAX_STACK_FRAMES
-    assert body["stacktrace"][-1]["function"] == "recurse"
+    assert body["stacktrace"][0]["function"] == "recurse"
 
 
 def test_transactions_and_sessions_are_not_sent(server):

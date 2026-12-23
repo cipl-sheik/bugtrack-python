@@ -46,7 +46,7 @@ def event_to_ingest(event: "Event") -> "Dict[str, Any]":
         "message": exc.get("value") or "",
     }
     if frames:
-        top = frames[-1]
+        top = frames[0]
         exception["file"] = top.get("filename") or top.get("abs_path")
         exception["line"] = top.get("lineno")
         exception["function"] = top.get("function")
@@ -111,6 +111,8 @@ def _frames(exc: "Dict[str, Any]") -> "List[Dict[str, Any]]":
         if "post_context" in frame:
             frame["post_context"] = frame["post_context"][:MAX_CONTEXT_LINES_PER_SIDE]
         out.append(frame)
+    # AppRadar expects the crash site first (it blames the first in-app frame).
+    out.reverse()
     return out
 
 
