@@ -1,0 +1,31 @@
+"""
+Instrumentation for Redis Blaster (rb)
+
+https://github.com/getsentry/rb
+"""
+
+from bugtracking.integrations.redis._sync_common import patch_redis_client
+from bugtracking.integrations.redis.modules.queries import _get_db_attributes
+
+
+def _patch_rb() -> None:
+    try:
+        import rb.clients  # type: ignore  # noqa: PLC0415
+    except ImportError:
+        pass
+    else:
+        patch_redis_client(
+            rb.clients.FanoutClient,
+            is_cluster=False,
+            get_db_attributes_fn=_get_db_attributes,
+        )
+        patch_redis_client(
+            rb.clients.MappingClient,
+            is_cluster=False,
+            get_db_attributes_fn=_get_db_attributes,
+        )
+        patch_redis_client(
+            rb.clients.RoutingClient,
+            is_cluster=False,
+            get_db_attributes_fn=_get_db_attributes,
+        )

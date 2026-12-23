@@ -1,0 +1,475 @@
+"""
+Sentry integration for MCP (Model Context Protocol) servers.
+
+This integration instruments MCP servers to create spans for tool, prompt,
+and resource handler execution, and captures errors that occur during execution.
+
+Supports the low-level `mcp.server.lowlevel.Server` API.
+"""
+
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from functools import wraps
+from typing import TYPE_CHECKING
+
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+from bugtracking.consts import OP
+from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
+from bugtracking.utils import (
+    capture_internal_exceptions,
+    event_from_exception,
+    package_version,
+    safe_serialize,
+)
+
+try:
+    from mcp.server.lowlevel import Server
+    from mcp.server.streamable_http import (
+        StreamableHTTPServerTransport,
+    )
+
+    MCP_PACKAGE_VERSION = package_version("mcp")
+
+except ImportError:
+    raise DidNotEnable("MCP SDK not installed or incompatible")
+
+
+if TYPE_CHECKING:
+    from typing import Any, Optional
+
+    from mcp.server.context import (
+        CallNext,
+        HandlerResult,
+        ServerRequestContext,
+    )
+    from starlette.types import Receive, Scope, Send
+
+    from bugtracking.traces import Span
+
+
+class MCPIntegration(Integration):
+    identifier = "mcp"
+    origin = "auto.ai.mcp"
+
+    @staticmethod
+    def setup_once() -> None:
+        """
+        Patches MCP server classes to instrument handler execution.
+        """
+        _check_minimum_version(MCPIntegration, MCP_PACKAGE_VERSION)
+
+        _patch_lowlevel_server()
+        _patch_handle_request()
+
+
+def _capture_exception(exc: "Any") -> None:
+    event, hint = event_from_exception(
+        exc,
+        mechanism={"type": "mcp", "handled": False},
+    )
+    bugtracking.capture_event(event, hint=hint)
+
+
+@contextmanager
+def _active_http_scopes(
+    ctx: "Any",
+) -> "Iterator[None]":
+    """
+    Use isolation and current scopes that were stored before the in-memory MCP request queue.
+    This ensures that MCP spans are nested under the HTTP server span when using the Streamable HTTP transport.
+    """
+    if (
+        ctx is None
+        or not hasattr(ctx, "request")
+        or ctx.request is None
+        or "state" not in ctx.request.scope
+    ):
+        yield
+        return
+
+    isolation_scope = ctx.request.scope["state"].get("bugtracking.isolation_scope")
+    current_scope = ctx.request.scope["state"].get("bugtracking.current_scope")
+
+    isolation_scope_context = (
+        nullcontext()
+        if isolation_scope is None
+        else bugtracking.scope.use_isolation_scope(isolation_scope)
+    )
+    current_scope_context = (
+        nullcontext()
+        if current_scope is None
+        else bugtracking.scope.use_scope(current_scope)
+    )
+
+    with isolation_scope_context, current_scope_context:
+        yield
+
+
+def _get_request_context_data(
+    ctx: "Any",
+) -> "tuple[Optional[str], Optional[str], str]":
+    """
+    Extract request ID, session ID, and MCP transport type from the request context.
+
+    Returns:
+        Tuple of (request_id, session_id, mcp_transport).
+        - request_id: May be None if not available
+        - session_id: May be None if not available
+        - mcp_transport: "http", "sse", "stdio"
+    """
+    request_id: "Optional[str]" = None
+    session_id: "Optional[str]" = None
+    mcp_transport: str = "stdio"
+
+    if ctx is not None:
+        request_id = ctx.request_id
+        if hasattr(ctx, "request") and ctx.request is not None:
+            request = ctx.request
+            # Detect transport type by checking request characteristics
+            if hasattr(request, "query_params") and request.query_params.get(
+                "session_id"
+            ):
+                # SSE transport uses query parameter
+                mcp_transport = "sse"
+                session_id = request.query_params.get("session_id")
+            elif hasattr(request, "headers"):
+                # StreamableHTTP transport uses header
+                mcp_transport = "http"
+                session_id = request.headers.get("mcp-session-id")
+
+    return request_id, session_id, mcp_transport
+
+
+def _set_span_input_data(
+    span: "Span",
+    handler_name: str,
+    span_data_key: str,
+    mcp_method_name: str,
+    arguments: "dict[str, Any]",
+    request_id: "Optional[str]",
+    session_id: "Optional[str]",
+    mcp_transport: str,
+) -> None:
+    """Set input span data for MCP handlers."""
+
+    # Set handler identifier
+    span.set_attribute(span_data_key, handler_name)
+    span.set_attribute(ATTRIBUTE.MCP_METHOD_NAME, mcp_method_name)
+
+    # Set transport/MCP transport type
+    span.set_attribute(
+        ATTRIBUTE.NETWORK_TRANSPORT,
+        "pipe" if mcp_transport == "stdio" else "tcp",
+    )
+    span.set_attribute(ATTRIBUTE.MCP_TRANSPORT, mcp_transport)
+
+    # Set request_id if provided
+    if request_id:
+        span.set_attribute(ATTRIBUTE.MCP_REQUEST_ID, request_id)
+
+    # Set session_id if provided
+    if session_id:
+        span.set_attribute(ATTRIBUTE.MCP_SESSION_ID, session_id)
+
+    # Set request arguments (excluding common request context objects)
+    for k, v in arguments.items():
+        span.set_attribute(f"mcp.request.argument.{k}", safe_serialize(v))
+
+
+def _extract_text_from_content_blocks(content_blocks: "Any") -> "Any":
+    texts = []
+    try:
+        for item in content_blocks:
+            if hasattr(item, "text"):
+                texts.append(item.text)
+            elif isinstance(item, dict) and "text" in item:
+                texts.append(item["text"])
+    except Exception:
+        return content_blocks
+    return " ".join(texts) if texts else content_blocks
+
+
+async def _instrument_tool_call(
+    ctx: "ServerRequestContext[Any, Any]",
+    call_next: "CallNext",
+) -> "HandlerResult":
+    """
+    Instrument a tool call as observed by the MCP Server middleware.
+    Creates and manages the MCP span and attaches all attributes on the span.
+    """
+    if ctx.params is None or ctx.params.get("name") is None:
+        return await call_next(ctx)
+
+    client = bugtracking.get_client()
+    handler_name = ctx.params["name"]
+    arguments = ctx.params.get("arguments")
+    if arguments is None or not client.options["data_collection"]["mcp"]["inputs"]:
+        arguments = {}
+
+    # Get request ID, session ID, and transport from context
+    request_id, session_id, mcp_transport = _get_request_context_data(ctx=ctx)
+
+    # Start span and execute
+    with _active_http_scopes(ctx=ctx), bugtracking.start_span(
+        name=f"tools/call {handler_name}",
+        attributes={
+            ATTRIBUTE.SENTRY_OP: OP.MCP_SERVER,
+            ATTRIBUTE.SENTRY_ORIGIN: MCPIntegration.origin,
+        },
+    ) as span:
+        # Set input span data
+        _set_span_input_data(
+            span,
+            handler_name,
+            ATTRIBUTE.GEN_AI_TOOL_NAME,
+            "tools/call",
+            arguments,
+            request_id,
+            session_id,
+            mcp_transport,
+        )
+
+        try:
+            result = await call_next(ctx)
+        except Exception as e:
+            with capture_internal_exceptions():
+                _capture_exception(e)
+            raise
+
+        if not isinstance(result, dict):
+            return result
+
+        integration = client.get_integration(MCPIntegration)
+        if integration is None:
+            return result
+
+        result_content = result
+        if "structuredContent" in result:
+            result_content = result["structuredContent"]
+        elif isinstance(result.get("content"), list):
+            result_content = _extract_text_from_content_blocks(result["content"])
+
+        if (
+            result_content is None
+            or not client.options["data_collection"]["mcp"]["outputs"]
+        ):
+            return result
+
+        span.set_attribute(
+            ATTRIBUTE.GEN_AI_TOOL_CALL_RESULT,
+            safe_serialize(result_content),
+        )
+
+    return result
+
+
+async def _instrument_prompt_get(
+    ctx: "ServerRequestContext[Any, Any]",
+    call_next: "CallNext",
+) -> "HandlerResult":
+    """
+    Instrument a prompt retrieval as observed by the MCP Server middleware.
+    Creates and manages the MCP span and attaches all attributes on the span.
+    """
+    if ctx.params is None or ctx.params.get("name") is None:
+        return await call_next(ctx)
+
+    client = bugtracking.get_client()
+    handler_name = ctx.params["name"]
+
+    arguments = ctx.params.get("arguments")
+
+    if arguments is None or not client.options["data_collection"]["mcp"]["inputs"]:
+        arguments = {}
+
+    # Get request ID, session ID, and transport from context
+    request_id, session_id, mcp_transport = _get_request_context_data(ctx=ctx)
+
+    # Start span and execute
+    with _active_http_scopes(ctx=ctx), bugtracking.start_span(
+        name=f"prompts/get {handler_name}",
+        attributes={
+            ATTRIBUTE.SENTRY_OP: OP.MCP_SERVER,
+            ATTRIBUTE.SENTRY_ORIGIN: MCPIntegration.origin,
+        },
+    ) as span:
+        # Set input span data
+        _set_span_input_data(
+            span,
+            handler_name,
+            ATTRIBUTE.GEN_AI_PROMPT_NAME,
+            "prompts/get",
+            arguments,
+            request_id,
+            session_id,
+            mcp_transport,
+        )
+
+        try:
+            result = await call_next(ctx)
+        except Exception as e:
+            with capture_internal_exceptions():
+                _capture_exception(e)
+            raise
+
+        if not isinstance(result, dict):
+            return result
+
+        integration = client.get_integration(MCPIntegration)
+        if integration is None:
+            return result
+
+        # For prompts, count messages and set role/content only for single-message prompts
+        try:
+            messages: "Optional[list[dict[str, Any]]]" = None
+            message_count = 0
+
+            if result.get("messages"):
+                messages = result["messages"]
+                message_count = len(messages)
+
+            # Always set message count if we found messages
+            if message_count > 0:
+                span.set_attribute(
+                    ATTRIBUTE.MCP_PROMPT_RESULT_MESSAGE_COUNT, message_count
+                )
+
+            if (
+                message_count != 1
+                or not client.options["data_collection"]["mcp"]["outputs"]
+                or not messages
+            ):
+                return result
+
+            first_message = messages[0]
+            # Extract role
+            role = None
+            if "role" in first_message:
+                role = first_message["role"]
+
+            if role:
+                span.set_attribute(ATTRIBUTE.MCP_PROMPT_RESULT_MESSAGE_ROLE, role)
+
+            content_text = None
+            if "content" in first_message:
+                msg_content = first_message["content"]
+                if "text" in msg_content:
+                    content_text = msg_content["text"]
+
+            if content_text:
+                span.set_attribute(
+                    ATTRIBUTE.MCP_PROMPT_RESULT_MESSAGE_CONTENT,
+                    content_text,
+                )
+        except Exception:
+            # Silently ignore if we can't extract message info
+            pass
+
+    return result
+
+
+async def _instrument_resource_read(
+    ctx: "ServerRequestContext[Any, Any]",
+    call_next: "CallNext",
+) -> "HandlerResult":
+    """
+    Instrument getting a resource as observed by the MCP Server middleware.
+    Creates and manages the MCP span and attaches all attributes on the span.
+    """
+    if ctx.params is None or ctx.params.get("uri") is None:
+        return await call_next(ctx)
+
+    handler_name = ctx.params["uri"]
+
+    # Get request ID, session ID, and transport from context
+    request_id, session_id, mcp_transport = _get_request_context_data(ctx=ctx)
+
+    # Start span and execute
+    with _active_http_scopes(ctx=ctx), bugtracking.start_span(
+        name=f"resources/read {handler_name}",
+        attributes={
+            ATTRIBUTE.SENTRY_OP: OP.MCP_SERVER,
+            ATTRIBUTE.SENTRY_ORIGIN: MCPIntegration.origin,
+        },
+    ) as span:
+        # Set input span data
+        _set_span_input_data(
+            span,
+            handler_name,
+            ATTRIBUTE.MCP_RESOURCE_URI,
+            "resources/read",
+            {},
+            request_id,
+            session_id,
+            mcp_transport,
+        )
+
+        protocol = None
+        if handler_name and "://" in handler_name:
+            protocol = handler_name.split("://")[0]
+        if protocol:
+            span.set_attribute(ATTRIBUTE.MCP_RESOURCE_PROTOCOL, protocol)
+
+        try:
+            result = await call_next(ctx)
+
+        except Exception as e:
+            with capture_internal_exceptions():
+                _capture_exception(e)
+            raise
+
+    return result
+
+
+async def _sentry_middleware(
+    ctx: "ServerRequestContext[Any, Any]", call_next: "CallNext"
+) -> "HandlerResult":
+    if ctx.method == "tools/call":
+        return await _instrument_tool_call(ctx, call_next)
+
+    if ctx.method == "prompts/get":
+        return await _instrument_prompt_get(ctx, call_next)
+
+    if ctx.method == "resources/read":
+        return await _instrument_resource_read(ctx, call_next)
+
+    return await call_next(ctx)
+
+
+def _patch_lowlevel_server() -> None:
+    """Patches the v2 Server to wrap tool/prompt/resource handlers.
+
+    Handlers can be registered either via the Server(...) constructor kwargs
+    (on_call_tool/on_get_prompt/on_read_resource) — the path the in-tree
+    MCPServer and most lowlevel examples use — or via add_request_handler.
+    Both are patched.
+    """
+    original_init = Server.__init__
+
+    @wraps(original_init)
+    def patched_init(self: "Server", *args: "Any", **kwargs: "Any") -> None:
+        original_init(self, *args, **kwargs)
+        self.middleware.append(_sentry_middleware)
+
+    Server.__init__ = patched_init  # type: ignore[method-assign]
+
+
+def _patch_handle_request() -> None:
+    original_handle_request = StreamableHTTPServerTransport.handle_request
+
+    @wraps(original_handle_request)
+    async def patched_handle_request(
+        self: "StreamableHTTPServerTransport",
+        scope: "Scope",
+        receive: "Receive",
+        send: "Send",
+    ) -> None:
+        scope.setdefault("state", {})["bugtracking.isolation_scope"] = (
+            bugtracking.get_isolation_scope()
+        )
+        scope["state"]["bugtracking.current_scope"] = bugtracking.get_current_scope()
+        await original_handle_request(self, scope, receive, send)
+
+    StreamableHTTPServerTransport.handle_request = patched_handle_request  # type: ignore[method-assign]

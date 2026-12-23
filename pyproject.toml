@@ -1,0 +1,492 @@
+#
+# Project dev dependencies (PEP 735 groups).
+# `dev` is installed by default; `typing` is opt-in via `uv run --group typing`.
+# Run tox with: `uv run tox -e <env>`
+# Run mypy with: `uv run --group typing mypy`
+#
+
+[dependency-groups]
+dev = [
+    "tox",
+    "tox-uv",
+    "coverage[toml]",
+    "prek>=0.5.10",
+    "ruff",
+    "typos",
+    # TODO: remove redundant sentry-conventions after proper migration from setup.py
+    "sentry-conventions>=0.38.0",
+]
+
+toxgen = [
+    "jinja2",
+    "packaging",
+    "pip",
+    "requests",
+]
+
+docs = [
+    "gevent",
+    "shibuya",
+    "sphinx",
+    "sphinx-autodoc-typehints[type_comments]>=2.3.0",
+    "typing-extensions",
+    # TODO: remove redundant sentry-conventions after proper migration from setup.py
+    "sentry-conventions>=0.38.0",
+]
+
+aws = [
+    "certifi",
+    "urllib3",
+    "sentry-conventions>=0.38.0",
+    # In Lambda functions botocore is used, and botocore has
+    # restrictions on urllib3
+    # https://github.com/boto/botocore/blob/develop/setup.cfg
+    # So we pin this here to make our Lambda layer work with
+    # Lambda Function using Python 3.7+
+    "urllib3<1.27; python_version < '3.10'",
+]
+
+typing = [
+    "mypy",
+    # =================
+    # TODO: remove redundant urllib3, certifi and sentry-conventions after proper migration from setup.py
+    "urllib3>=1.26.11",
+    "certifi",
+    "sentry-conventions>=0.38.0",
+    # =================
+    "types-protobuf",
+    "types-gevent",
+    "types-greenlet",
+    "types-redis",
+    "types-setuptools<71",
+    "types-webob",
+    "opentelemetry-distro[otlp]",
+    "pymongo",
+    "loguru",
+    "httpcore[asyncio,http2]",
+    "launchdarkly-server-sdk",
+    "openfeature-sdk",
+    "statsig",
+    "UnleashClient<6",
+    "typer",
+    "strawberry-graphql",
+    "httpx",
+    "httpx2",
+    "botocore-stubs",
+    "werkzeug",
+    "mcp>=2.0.0b1",
+    "starlette>=1.3.1",
+    "python-multipart>=0.0.32",
+    "pydantic>=2.13.4",
+    "pydantic-ai-slim>=2.23.0",
+    "langchain-core>=1.5.3",
+    "huggingface-hub>=1.26.1",
+    "anthropic>=1.2.0",
+    "google-genai>=2.21.0",
+    "openai>=3.7.0",
+    "tiktoken>=0.14.0",
+    "aiohttp>=3.14.3",
+    "openai-agents>=0.22.0",
+    "mistralai>=2.10.1",
+    "typesafe-sdk>=0.7.5",
+    "mypy-boto3-bedrock-runtime>=1.43.62",
+    "litellm>=1.112.1",
+    "pytest>=9.2.0",
+]
+test = [
+    "dataclasses ; python_full_version < '3.7'",
+    "pytest>=6.0.0",
+    "pytest-cov",
+]
+
+#
+# Tool: Coverage
+#
+
+[tool.coverage.run]
+branch = true
+core = "ctrace"
+# Store paths relative to the repo root so data files from different machines
+# (e.g. the 3.6/3.7 container vs. the normal runner) combine into one source.
+relative_files = true
+omit = [
+    "/tmp/*",
+    "*/tests/*",
+    "*/.venv/*",
+]
+
+[tool.coverage.paths]
+# Map the differing absolute prefixes (container vs. runner) back to one source.
+source = [
+    "bugtracking/",
+    "*/bugtracking/",
+]
+
+[tool.coverage.report]
+exclude_also = [
+    "if TYPE_CHECKING:",
+]
+
+#
+# Tool: Pytest
+#
+
+[tool.pytest.ini_options]
+addopts = "-vvv -rfEs -s --durations=5 --cov=./bugtracking --cov-branch --cov-report= --tb=short"
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "tests_internal_exceptions: Handle internal exceptions just as the SDK does, to test it. (Otherwise internal exceptions are recorded and reraised.)",
+]
+filterwarnings = [
+    "error:::bugtracking\\b",
+    "error::pytest.PytestUnraisableExceptionWarning",
+    "ignore:pkg_resources is deprecated as an API::bugtracking\\.utils",
+    "ignore:The model '.*' is deprecated and will reach end-of-life:DeprecationWarning:bugtracking\\.integrations\\.anthropic",
+    "ignore:coroutine 'patch_loop_close\\.<locals>\\._flush' was never awaited:RuntimeWarning",
+    "ignore:Unclosed MongoClient:ResourceWarning",
+    "ignore:unclosed database in <sqlite3\\.Connection:ResourceWarning",
+]
+
+[tool.pytest-watch]
+verbose = true
+nobeep = true
+
+#
+# Tool: Mypy
+#
+
+[tool.mypy]
+files = [
+    "bugtracking",
+    "tests",
+    "scripts",
+]
+explicit_package_bases = true
+allow_redefinition = true
+check_untyped_defs = true
+disallow_any_generics = true
+disallow_incomplete_defs = true
+disallow_subclassing_any = true
+disallow_untyped_decorators = true
+disallow_untyped_defs = true
+enable_error_code = ["possibly-undefined", "unused-awaitable"]
+no_implicit_optional = true
+python_version = "3.11"
+strict_equality = true
+strict_optional = true
+warn_redundant_casts = true
+warn_unused_configs = true
+warn_unused_ignores = true
+
+# Relaxations for code written before mypy was introduced
+# Do not use wildcards in module paths, otherwise added modules will
+# automatically have the same set of relaxed rules as the rest
+[[tool.mypy.overrides]]
+module = "cohere.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "django.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "pyramid.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "aiohttp.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "anthropic.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "sanic.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "tornado.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "rq.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "pyspark.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "langchain_core.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "langchain.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "langgraph.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "google.genai.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "executing.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "asttokens.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "pure_eval.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "blinker.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "bugtracking._queue"
+ignore_missing_imports = true
+disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = "bugtracking._lru_cache"
+disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = "celery.app.trace"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "flask.signals"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "apscheduler.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "huey.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "openai.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "openfeature.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "huggingface_hub.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "arq.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "grpc.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "agents.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "dramatiq.*"
+ignore_missing_imports = true
+
+# These tests are only checked at the module level and where they're annotated.
+# - Bodies of untyped test functions are not checked, so type: ignore comments
+#   in them would be reported as unused.
+# - Most integration test dependencies are not installed in the typing
+#   environment.
+# Remove modules from this list once they pass the strict checks. New test
+# modules are not added here, so they are checked like the rest of the SDK.
+[[tool.mypy.overrides]]
+module = [
+    "tests",
+    "tests.conftest",
+    "tests.profiler.*",
+    "tests.test_agent_hint",
+    "tests.test_ai_monitoring",
+    "tests.test_api",
+    "tests.test_attributes",
+    "tests.test_basics",
+    "tests.test_client",
+    "tests.test_conftest",
+    "tests.test_crons",
+    "tests.test_data_collection",
+    "tests.test_dsc",
+    "tests.test_envelope",
+    "tests.test_exceptiongroup",
+    "tests.test_feature_flags",
+    "tests.test_full_stack_frames",
+    "tests.test_gevent",
+    "tests.test_import",
+    "tests.test_logs",
+    "tests.test_lru_cache",
+    "tests.test_metrics",
+    "tests.test_monitor",
+    "tests.test_propagationcontext",
+    "tests.test_scope",
+    "tests.test_serializer",
+    "tests.test_sessions",
+    "tests.test_shadowed_module",
+    "tests.test_spotlight",
+    "tests.test_tracing_utils",
+    "tests.test_transport",
+    "tests.test_types",
+    "tests.test_utils",
+    "tests.tracing.*",
+    "tests.utils.*",
+    "tests.integrations",
+    "tests.integrations.aiohttp.*",
+    "tests.integrations.aiomysql.*",
+    "tests.integrations.anthropic.*",
+    "tests.integrations.apscheduler.*",
+    "tests.integrations.argv.*",
+    "tests.integrations.ariadne.*",
+    "tests.integrations.arq.*",
+    "tests.integrations.asgi.*",
+    "tests.integrations.asyncio.*",
+    "tests.integrations.asyncpg.*",
+    "tests.integrations.aws_lambda.*",
+    "tests.integrations.beam.*",
+    "tests.integrations.boto3.*",
+    "tests.integrations.bottle.*",
+    "tests.integrations.celery.*",
+    "tests.integrations.chalice.*",
+    "tests.integrations.clickhouse_driver.*",
+    "tests.integrations.cloud_resource_context.*",
+    "tests.integrations.cohere.*",
+    "tests.integrations.conftest",
+    "tests.integrations.django.*",
+    "tests.integrations.dramatiq.*",
+    "tests.integrations.elasticsearch.*",
+    "tests.integrations.excepthook.*",
+    "tests.integrations.falcon.*",
+    "tests.integrations.fastapi.*",
+    "tests.integrations.fastmcp.*",
+    "tests.integrations.flask.*",
+    "tests.integrations.gcp.*",
+    "tests.integrations.google_genai.*",
+    "tests.integrations.gql.*",
+    "tests.integrations.graphene.*",
+    "tests.integrations.grpc.*",
+    "tests.integrations.httpx.*",
+    "tests.integrations.httpx2.*",
+    "tests.integrations.huey.*",
+    "tests.integrations.huggingface_hub.*",
+    "tests.integrations.langchain.*",
+    "tests.integrations.langgraph.*",
+    "tests.integrations.launchdarkly.*",
+    "tests.integrations.litellm.*",
+    "tests.integrations.litestar.*",
+    "tests.integrations.logging.*",
+    "tests.integrations.loguru.*",
+    "tests.integrations.mcp.*",
+    "tests.integrations.mistral.*",
+    "tests.integrations.modules.*",
+    "tests.integrations.openai.*",
+    "tests.integrations.openai_agents.*",
+    "tests.integrations.openfeature.*",
+    "tests.integrations.otlp.*",
+    "tests.integrations.pure_eval.*",
+    "tests.integrations.pymongo.*",
+    "tests.integrations.pyramid.*",
+    "tests.integrations.pyreqwest.*",
+    "tests.integrations.quart.*",
+    "tests.integrations.ray.*",
+    "tests.integrations.redis.*",
+    "tests.integrations.redis_py_cluster_legacy.*",
+    "tests.integrations.requests.*",
+    "tests.integrations.rq.*",
+    "tests.integrations.rust_tracing.*",
+    "tests.integrations.sanic.*",
+    "tests.integrations.serverless.*",
+    "tests.integrations.socket.*",
+    "tests.integrations.spark.*",
+    "tests.integrations.sqlalchemy.*",
+    "tests.integrations.starlette.*",
+    "tests.integrations.starlite.*",
+    "tests.integrations.statsig.*",
+    "tests.integrations.stdlib.*",
+    "tests.integrations.strawberry.*",
+    "tests.integrations.sys_exit.*",
+    "tests.integrations.test_gnu_backtrace",
+    "tests.integrations.threading.*",
+    "tests.integrations.tornado.*",
+    "tests.integrations.trytond_wsgi.*",
+    "tests.integrations.typer.*",
+    "tests.integrations.typesafe.*",
+    "tests.integrations.unleash.*",
+    "tests.integrations.unraisablehook.*",
+    "tests.integrations.utils",
+    "tests.integrations.wsgi.*",
+]
+check_untyped_defs = false
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_decorators = false
+disallow_subclassing_any = false
+warn_unused_ignores = false
+disable_error_code = ["import-not-found", "import-untyped", "annotation-unchecked"]
+
+#
+# Tool: Ruff (linting and formatting)
+#
+
+[tool.ruff]
+# Target Python 3.7+ (minimum version supported by ruff)
+target-version = "py37"
+
+# Exclude files and directories
+extend-exclude = [
+    "*_pb2.py",     # Protocol Buffer files (covers all pb2 files including grpc_test_service_pb2.py)
+    "*_pb2_grpc.py", # Protocol Buffer files (covers all pb2_grpc files including grpc_test_service_pb2_grpc.py)
+    "checkouts",    # From flake8
+    "lol*",         # From flake8
+    ".agents", # Developer tooling that will not be included in user applications where python 3.7 needs to be supported
+]
+
+[tool.ruff.lint]
+# Match flake8's default rule selection exactly
+# Flake8 by default only enables E and W (pycodestyle) + F (pyflakes)
+select = [
+    "E",   # pycodestyle errors (same as flake8 default)
+    "W",   # pycodestyle warnings (same as flake8 default)
+    "F",   # Pyflakes (same as flake8 default)
+    "I",
+    "T20",     # print() and pprint() calls
+    "PT011",   # pytest.raises() too broad
+    "PLC0415", # Import not at the top level of the file
+    "RUF100",  # Unused noqa directive
+]
+
+# Use ONLY the same ignores as the original flake8 config + compatibility for this codebase
+ignore = [
+    "E203", # Whitespace before ':'
+    "E501", # Line too long
+    "E402", # Module level import not at top of file
+    "E731", # Do not assign a lambda expression, use a def
+
+    # Additional ignores for codebase compatibility
+    "E721", # Use isinstance instead of type() == - existing pattern in this codebase
+]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/**" = ["T20"]
+"tests/**" = ["T20", "PLC0415"]
+
+[tool.ruff.format]
+# ruff format already excludes the same files as specified in extend-exclude
+# Ensure Python 3.7 compatibility - avoid using Python 3.9+ syntax features
+skip-magic-trailing-comma = false

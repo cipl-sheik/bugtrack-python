@@ -1,0 +1,109 @@
+from unittest import mock
+
+import pytest
+import requests
+
+from bugtracking import capture_message
+from bugtracking.consts import SPANDATA
+from bugtracking.integrations.stdlib import StdlibIntegration
+from tests.conftest import ApproxDict, create_mock_http_server
+
+PORT = create_mock_http_server()
+
+
+def test_crumb_capture(sentry_init, capture_events):
+    sentry_init(
+        integrations=[StdlibIntegration()],
+    )
+    events = capture_events()
+
+    url = f"http://localhost:{PORT}/hello-world"
+    response = requests.get(url)
+    capture_message("Testing!")
+
+    (event,) = events
+    (crumb,) = event["breadcrumbs"]["values"]
+    assert crumb["type"] == "http"
+    assert crumb["category"] == "httplib"
+
+    assert crumb["data"] == ApproxDict(
+        {
+            SPANDATA.URL_FULL: url,
+            SPANDATA.HTTP_REQUEST_METHOD: "GET",
+            SPANDATA.HTTP_STATUS_CODE: response.status_code,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "status_code,level",
+    [
+        (200, None),
+        (301, None),
+        (403, "warning"),
+        (405, "warning"),
+        (500, "error"),
+    ],
+)
+def test_crumb_capture_client_error(sentry_init, capture_events, status_code, level):
+    sentry_init(
+        integrations=[StdlibIntegration()],
+    )
+
+    events = capture_events()
+
+    url = f"http://localhost:{PORT}/status/{status_code}"
+    response = requests.get(url)
+
+    assert response.status_code == status_code
+
+    capture_message("Testing!")
+
+    (event,) = events
+    (crumb,) = event["breadcrumbs"]["values"]
+    assert crumb["type"] == "http"
+    assert crumb["category"] == "httplib"
+
+    if level is None:
+        assert "level" not in crumb
+    else:
+        assert crumb["level"] == level
+
+    assert crumb["data"] == ApproxDict(
+        {
+            SPANDATA.URL_FULL: url,
+            SPANDATA.HTTP_REQUEST_METHOD: "GET",
+            SPANDATA.HTTP_STATUS_CODE: response.status_code,
+        }
+    )
+
+
+@pytest.mark.tests_internal_exceptions
+def test_omit_url_data_if_parsing_fails(sentry_init, capture_events):
+    sentry_init(
+        integrations=[StdlibIntegration()],
+    )
+
+    events = capture_events()
+
+    url = f"http://localhost:{PORT}/ok"
+
+    with mock.patch(
+        "bugtracking.integrations.stdlib.parse_url",
+        side_effect=ValueError,
+    ):
+        response = requests.get(url)
+
+    capture_message("Testing!")
+
+    (event,) = events
+    assert event["breadcrumbs"]["values"][0]["data"] == ApproxDict(
+        {
+            SPANDATA.HTTP_REQUEST_METHOD: "GET",
+            SPANDATA.HTTP_STATUS_CODE: response.status_code,
+            # no url related data
+        }
+    )
+    assert SPANDATA.URL_FULL not in event["breadcrumbs"]["values"][0]["data"]
+    assert SPANDATA.URL_FRAGMENT not in event["breadcrumbs"]["values"][0]["data"]
+    assert SPANDATA.URL_QUERY not in event["breadcrumbs"]["values"][0]["data"]

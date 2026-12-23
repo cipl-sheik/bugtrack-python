@@ -1,0 +1,80 @@
+import logging
+import pickle
+from datetime import datetime, timezone
+
+import pytest
+
+import bugtracking
+from bugtracking._compat import PY38
+
+pytest.importorskip("gevent")
+
+
+@pytest.fixture
+def capturing_server(request, wsgi_capturing_server):
+    wsgi_capturing_server.start()
+    request.addfinalizer(wsgi_capturing_server.stop)
+    return wsgi_capturing_server
+
+
+@pytest.fixture
+def make_client(request, wsgi_capturing_server):
+    def inner(**kwargs):
+        return bugtracking.Client(
+            "http://foobar@{}/132".format(wsgi_capturing_server.url[len("http://") :]),
+            **kwargs,
+        )
+
+    return inner
+
+
+@pytest.mark.forked
+@pytest.mark.parametrize("debug", (True, False))
+@pytest.mark.parametrize("client_flush_method", ["close", "flush"])
+@pytest.mark.parametrize("use_pickle", (True, False))
+@pytest.mark.parametrize("compression", (True, False))
+@pytest.mark.parametrize("http2", [True, False] if PY38 else [False])
+def test_transport_works_gevent(
+    capturing_server,
+    request,
+    capsys,
+    caplog,
+    debug,
+    make_client,
+    client_flush_method,
+    use_pickle,
+    compression,
+    http2,
+):
+    caplog.set_level(logging.DEBUG)
+
+    experiments = {}
+
+    if http2:
+        experiments["transport_http2"] = True
+
+    client = make_client(
+        debug=debug,
+        transport_compression=compression,
+        _experiments=experiments,
+    )
+
+    if use_pickle:
+        client = pickle.loads(pickle.dumps(client))
+
+    bugtracking.get_global_scope().set_client(client)
+    request.addfinalizer(lambda: bugtracking.get_global_scope().set_client(None))
+
+    bugtracking.add_breadcrumb(
+        level="info", message="i like bread", timestamp=datetime.now(timezone.utc)
+    )
+    bugtracking.capture_message("löl")
+
+    getattr(client, client_flush_method)()
+
+    out, err = capsys.readouterr()
+    assert not err and not out
+    assert capturing_server.captured
+    assert capturing_server.captured[0].compressed == compression
+
+    assert any("Sending envelope" in record.msg for record in caplog.records) == debug

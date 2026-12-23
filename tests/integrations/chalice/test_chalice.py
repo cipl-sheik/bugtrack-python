@@ -1,0 +1,243 @@
+import time
+
+import pytest
+from chalice import BadRequestError, Chalice
+from chalice.local import LambdaContext, LocalGateway
+from pytest_chalice.handlers import RequestHandler
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+from bugtracking import capture_message
+from bugtracking.integrations.chalice import CHALICE_VERSION, ChaliceIntegration
+from bugtracking.utils import parse_version
+
+CHALICE_VERSION_TUPLE = parse_version(CHALICE_VERSION)
+assert CHALICE_VERSION_TUPLE is not None
+
+
+def _populate_lambda_context(context):
+    fn = context.function_name
+    context.invoked_function_arn = (
+        f"arn:aws:lambda:us-east-1:123456789012:function:{fn}"
+    )
+    context.log_group_name = f"/aws/lambda/{fn}"
+    context.log_stream_name = "2024/01/01/[$LATEST]abcdef1234567890"
+    context.aws_request_id = "test-request-id-1234"
+    return context
+
+
+def _generate_lambda_context(self):
+    # Monkeypatch of the function _generate_lambda_context
+    # from the class LocalGateway
+    # for mock the timeout
+    if self._config.lambda_timeout is None:
+        timeout = 10 * 1000
+    else:
+        timeout = self._config.lambda_timeout * 1000
+    context = LambdaContext(
+        function_name=self._config.function_name,
+        memory_size=self._config.lambda_memory_size,
+        max_runtime_ms=timeout,
+    )
+    return _populate_lambda_context(context)
+
+
+@pytest.fixture
+def app(sentry_init):
+    sentry_init(
+        integrations=[ChaliceIntegration()],
+        traces_sample_rate=1.0,
+    )
+    app = Chalice(app_name="sentry_chalice")
+
+    @app.route("/boom")
+    def boom():
+        raise Exception("boom goes the dynamite!")
+
+    @app.route("/context")
+    def has_request():
+        raise Exception("boom goes the dynamite!")
+
+    @app.route("/badrequest")
+    def badrequest():
+        raise BadRequestError("bad-request")
+
+    @app.route("/message")
+    def hi():
+        capture_message("hi")
+        return {"status": "ok"}
+
+    @app.route("/message/{message_id}")
+    def hi_with_id(message_id):
+        capture_message("hi again")
+        return {"status": "ok"}
+
+    LocalGateway._generate_lambda_context = _generate_lambda_context
+
+    return app
+
+
+@pytest.fixture
+def lambda_context_args():
+    return ["lambda_name", 256]
+
+
+def test_exception_boom(app, client: RequestHandler) -> None:
+    response = client.get("/boom")
+    assert response.status_code == 500
+    assert response.json == {
+        "Code": "InternalServerError",
+        "Message": "An internal server error occurred.",
+    }
+
+
+def test_has_request(app, capture_events, client: RequestHandler):
+    events = capture_events()
+
+    response = client.get("/context")
+    assert response.status_code == 500
+
+    (event,) = events
+    assert event["level"] == "error"
+    (exception,) = event["exception"]["values"]
+    assert exception["type"] == "Exception"
+
+
+def test_scheduled_event(app, lambda_context_args):
+    @app.schedule("rate(1 minutes)")
+    def every_hour(event):
+        raise Exception("schedule event!")
+
+    context = _populate_lambda_context(
+        LambdaContext(*lambda_context_args, max_runtime_ms=10000, time_source=time)
+    )
+
+    lambda_event = {
+        "version": "0",
+        "account": "120987654312",
+        "region": "us-west-1",
+        "detail": {},
+        "detail-type": "Scheduled Event",
+        "source": "aws.events",
+        "time": "1970-01-01T00:00:00Z",
+        "id": "event-id",
+        "resources": ["arn:aws:events:us-west-1:120987654312:rule/my-schedule"],
+    }
+    with pytest.raises(Exception, match="schedule event!"):
+        every_hour(lambda_event, context=context)
+
+
+@pytest.mark.skipif(
+    CHALICE_VERSION_TUPLE >= (1, 26, 0),
+    reason="different behavior based on chalice version",
+)
+def test_bad_request_old(client: RequestHandler) -> None:
+    response = client.get("/badrequest")
+
+    assert response.status_code == 400
+    assert response.json == {
+        "Code": "BadRequestError",
+        "Message": "BadRequestError: bad-request",
+    }
+
+
+@pytest.mark.skipif(
+    CHALICE_VERSION_TUPLE < (1, 26, 0),
+    reason="different behavior based on chalice version",
+)
+def test_bad_request(client: RequestHandler) -> None:
+    response = client.get("/badrequest")
+
+    assert response.status_code == 400
+    assert response.json == {
+        "Code": "BadRequestError",
+        "Message": "bad-request",
+    }
+
+
+@pytest.mark.parametrize(
+    "url,expected_transaction,expected_source",
+    [
+        ("/message", "api_handler", "component"),
+        ("/message/123456", "api_handler", "component"),
+    ],
+)
+def test_transaction(
+    app,
+    client: RequestHandler,
+    capture_events,
+    url,
+    expected_transaction,
+    expected_source,
+):
+    events = capture_events()
+
+    response = client.get(url)
+    assert response.status_code == 200
+
+    (event,) = events
+    assert event["transaction"] == expected_transaction
+    assert event["transaction_info"] == {"source": expected_source}
+
+
+def test_existing_span(sentry_init, capture_items, app):
+    """When a segment already exists (e.g. created by the AWS Lambda
+    integration), Chalice decorates it instead of creating a duplicate."""
+    client = RequestHandler(app)
+    items = capture_items("span")
+
+    with bugtracking.start_span(
+        name="lambda_segment",
+        parent_span=None,
+        attributes={
+            ATTRIBUTE.SENTRY_ORIGIN: "auto.function.aws_lambda",
+            ATTRIBUTE.SENTRY_OP: "function.aws",
+            ATTRIBUTE.FAAS_NAME: "api_handler",
+        },
+    ):
+        response = client.get("/message")
+        assert response.status_code == 200
+
+    bugtracking.flush()
+
+    segment_spans = [s.payload for s in items if s.payload.get("is_segment")]
+    assert len(segment_spans) == 1
+    span = segment_spans[0]
+
+    attrs = span["attributes"]
+    assert attrs[ATTRIBUTE.SENTRY_ORIGIN] == "auto.function.chalice"
+    assert attrs[ATTRIBUTE.SENTRY_OP] == "function.aws"
+    assert attrs[ATTRIBUTE.FAAS_NAME] == "api_handler"
+    assert span["status"] == "ok"
+
+
+def test_existing_span_error(
+    sentry_init,
+    capture_items,
+    app,
+):
+    client = RequestHandler(app)
+    items = capture_items("event", "span")
+
+    with bugtracking.start_span(
+        name="lambda_segment",
+        parent_span=None,
+        attributes={ATTRIBUTE.SENTRY_ORIGIN: "auto.function.aws_lambda"},
+    ):
+        response = client.get("/boom")
+        assert response.status_code == 500
+
+    bugtracking.flush()
+
+    error_items = [i for i in items if i.type == "event"]
+    assert len(error_items) == 1
+
+    segment_spans = [
+        s.payload for s in items if s.type == "span" and s.payload.get("is_segment")
+    ]
+    assert len(segment_spans) == 1
+    assert (
+        segment_spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN]
+        == "auto.function.chalice"
+    )
+    assert segment_spans[0]["status"] == "error"

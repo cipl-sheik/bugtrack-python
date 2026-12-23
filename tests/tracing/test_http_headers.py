@@ -1,0 +1,84 @@
+from unittest import mock
+
+import pytest
+
+import bugtracking
+from bugtracking.traces import Span
+from bugtracking.tracing_utils import extract_sentrytrace_data
+
+
+@pytest.mark.parametrize("traces_sample_rate", [1.0, 0.0, None])
+def test_to_traceparent(sentry_init, traces_sample_rate):
+    sentry_init(
+        traces_sample_rate=traces_sample_rate,
+    )
+
+    with bugtracking.start_span(name="/interactions/other-dogs/new-dog") as span:
+        traceparent = bugtracking.get_traceparent()
+
+        parts = traceparent.split("-")
+        if traces_sample_rate is None:
+            propagation_context = (
+                bugtracking.get_current_scope().get_active_propagation_context()
+            )
+            assert parts[0] == propagation_context.trace_id  # trace_id
+            assert parts[1] == propagation_context.span_id  # parent_span_id
+            assert len(parts) == 2
+        else:
+            assert parts[0] == span.trace_id  # trace_id
+            assert parts[1] == span.span_id  # parent_span_id
+            if traces_sample_rate == 1.0:
+                assert parts[2] == "1"
+            else:
+                assert parts[2] == "0"
+
+
+@pytest.mark.parametrize("sampling_decision", [True, False])
+def test_sentrytrace_extraction(sampling_decision):
+    sentrytrace_header = "12312012123120121231201212312012-0415201309082013-{}".format(
+        1 if sampling_decision is True else 0
+    )
+    assert extract_sentrytrace_data(sentrytrace_header) == {
+        "trace_id": "12312012123120121231201212312012",
+        "parent_span_id": "0415201309082013",
+        "parent_sampled": sampling_decision,
+    }
+
+
+def test_sentrytrace_extraction_multiple_headers():
+    sentrytrace_header = (
+        "12312012123120121231201212312012-0415201309082013-1,"
+        "12312012123120121231201212312012-0000000000000000-0"
+    )
+    assert extract_sentrytrace_data(sentrytrace_header) == {
+        "trace_id": "12312012123120121231201212312012",
+        "parent_span_id": "0415201309082013",
+        "parent_sampled": True,
+    }
+
+
+def test_sentrytrace_extraction_leading_empty_fragment():
+    sentrytrace_header = ",12312012123120121231201212312012-0415201309082013-1"
+    assert extract_sentrytrace_data(sentrytrace_header) == {
+        "trace_id": "12312012123120121231201212312012",
+        "parent_span_id": "0415201309082013",
+        "parent_sampled": True,
+    }
+
+
+def test_iter_headers(sentry_init, monkeypatch):
+    sentry_init(
+        traces_sample_rate=0.0,
+    )
+    monkeypatch.setattr(
+        Span,
+        "_to_traceparent",
+        mock.Mock(return_value="12312012123120121231201212312012-0415201309082013-0"),
+    )
+
+    with bugtracking.start_span(name="/interactions/other-dogs/new-dog") as span:
+        headers = dict(span._iter_headers())
+        assert (
+            headers["sentry-trace"]
+            == "12312012123120121231201212312012-0415201309082013-0"
+        )

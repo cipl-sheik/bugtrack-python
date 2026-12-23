@@ -1,0 +1,96 @@
+from functools import wraps
+from typing import TYPE_CHECKING
+
+from django.dispatch import Signal
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+from bugtracking.consts import OP
+from bugtracking.integrations.django import DJANGO_VERSION
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any, Union
+
+
+def _get_receiver_name(receiver: "Callable[..., Any]") -> str:
+    name = ""
+
+    if hasattr(receiver, "__qualname__"):
+        name = receiver.__qualname__
+    elif hasattr(receiver, "__name__"):  # Python 2.7 has no __qualname__
+        name = receiver.__name__
+    elif hasattr(
+        receiver, "func"
+    ):  # certain functions (like partials) don't have a name
+        if hasattr(receiver, "func") and hasattr(receiver.func, "__name__"):
+            name = "partial(<function " + receiver.func.__name__ + ">)"
+
+    if (
+        name == ""
+    ):  # In case nothing was found, return the string representation (this is the slowest case)
+        return str(receiver)
+
+    if hasattr(receiver, "__module__"):  # prepend with module, if there is one
+        name = receiver.__module__ + "." + name
+
+    return name
+
+
+def patch_signals() -> None:
+    """
+    Patch django signal receivers to create a span.
+
+    This only wraps sync receivers. Django>=5.0 introduced async receivers, but
+    since we don't create transactions for ASGI Django, we don't wrap them.
+    """
+    from bugtracking.integrations.django import DjangoIntegration  # noqa: PLC0415
+
+    old_live_receivers = Signal._live_receivers
+
+    def _sentry_live_receivers(
+        self: "Signal", sender: "Any"
+    ) -> "Union[tuple[list[Callable[..., Any]], list[Callable[..., Any]]], list[Callable[..., Any]]]":
+        if DJANGO_VERSION >= (5, 0):
+            sync_receivers, async_receivers = old_live_receivers(self, sender)
+        else:
+            sync_receivers = old_live_receivers(self, sender)
+            async_receivers = []
+
+        def sentry_sync_receiver_wrapper(
+            receiver: "Callable[..., Any]",
+        ) -> "Callable[..., Any]":
+            @wraps(receiver)
+            def wrapper(*args: "Any", **kwargs: "Any") -> "Any":
+                signal_name = _get_receiver_name(receiver)
+
+                if bugtracking.get_current_span() is None:
+                    return receiver(*args, **kwargs)
+
+                with bugtracking.start_span(
+                    name=signal_name,
+                    attributes={
+                        ATTRIBUTE.SENTRY_OP: OP.FUNCTION,
+                        ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                        ATTRIBUTE.CODE_FUNCTION_NAME: signal_name,
+                    },
+                ):
+                    return receiver(*args, **kwargs)
+
+            return wrapper
+
+        integration = bugtracking.get_client().get_integration(DjangoIntegration)
+        if (
+            integration
+            and integration.signals_spans
+            and self not in integration.signals_denylist
+        ):
+            for idx, receiver in enumerate(sync_receivers):
+                sync_receivers[idx] = sentry_sync_receiver_wrapper(receiver)
+
+        if DJANGO_VERSION >= (5, 0):
+            return sync_receivers, async_receivers
+        else:
+            return sync_receivers
+
+    Signal._live_receivers = _sentry_live_receivers

@@ -1,0 +1,178 @@
+from unittest.mock import MagicMock
+
+import pytest
+import redis
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+from bugtracking import capture_message
+from bugtracking.consts import OP
+from bugtracking.integrations.redis import RedisIntegration
+
+
+@pytest.fixture(autouse=True)
+def monkeypatch_rediscluster_class(reset_integrations):
+    pipeline_cls = redis.cluster.ClusterPipeline
+    redis.cluster.NodesManager.initialize = lambda *_, **__: None
+    redis.RedisCluster.command = lambda *_: {}
+    redis.RedisCluster.pipeline = lambda *_, **__: pipeline_cls(
+        MagicMock(), MagicMock()
+    )
+    redis.RedisCluster.get_default_node = lambda *_, **__: redis.cluster.ClusterNode(
+        "localhost", 6379
+    )
+    pipeline_cls.execute = lambda *_, **__: None
+    redis.RedisCluster.execute_command = lambda *_, **__: []
+
+
+def test_rediscluster_breadcrumb(sentry_init, capture_events):
+    sentry_init(integrations=[RedisIntegration()])
+    events = capture_events()
+
+    rc = redis.RedisCluster(host="localhost", port=6379)
+    rc.get("foobar")
+    capture_message("hi")
+
+    (event,) = events
+    crumbs = event["breadcrumbs"]["values"]
+
+    # on initializing a RedisCluster, a COMMAND call is made - this is not important for the test
+    # but must be accounted for
+    assert len(crumbs) in (1, 2)
+    assert len(crumbs) == 1 or crumbs[0]["message"] == "COMMAND"
+
+    crumb = crumbs[-1]
+
+    assert crumb == {
+        "category": "redis",
+        "message": "GET 'foobar'",
+        "data": {
+            "db.operation": "GET",
+            "redis.key": "foobar",
+            "redis.command": "GET",
+            "redis.is_cluster": True,
+        },
+        "timestamp": crumb["timestamp"],
+        "type": "redis",
+    }
+
+
+@pytest.mark.parametrize(
+    "data_collection, description",
+    [
+        ({"database_query_data": False}, "SET 'bar' [Filtered]"),
+        ({"database_query_data": True}, "SET 'bar' 1"),
+    ],
+)
+def test_rediscluster_basic(
+    sentry_init,
+    capture_items,
+    data_collection,
+    description,
+):
+    sentry_init(
+        integrations=[RedisIntegration()],
+        traces_sample_rate=1.0,
+        data_collection=data_collection,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        rc = redis.RedisCluster(host="localhost", port=6379)
+        rc.set("bar", 1)
+
+    bugtracking.flush()
+
+    # on initializing a RedisCluster, a COMMAND call may be emitted
+    payloads = [item.payload for item in items]
+    parent_span = payloads[-1]
+    redis_spans = payloads[:-1]
+    assert parent_span["name"] == "custom parent"
+    assert len(redis_spans) in (1, 2)
+    assert len(redis_spans) == 1 or redis_spans[0]["name"] == "COMMAND"
+
+    span = redis_spans[-1]
+    assert span["name"] == description
+    attrs = span["attributes"]
+    assert attrs[ATTRIBUTE.SENTRY_OP] == OP.DB_QUERY
+    assert attrs[ATTRIBUTE.DB_SYSTEM_NAME] == "redis"
+    assert attrs[ATTRIBUTE.DB_DRIVER_NAME] == "redis-py"
+    # ClusterNode converts localhost to 127.0.0.1
+    assert attrs[ATTRIBUTE.SERVER_ADDRESS] == "127.0.0.1"
+    assert attrs[ATTRIBUTE.SERVER_PORT] == 6379
+    assert attrs[ATTRIBUTE.DB_OPERATION_NAME] == "SET"
+    assert attrs[ATTRIBUTE.DB_REDIS_KEY] == "bar"
+
+
+def test_rediscluster_pipeline(sentry_init, capture_items):
+    sentry_init(
+        integrations=[RedisIntegration()],
+        traces_sample_rate=1.0,
+    )
+
+    rc = redis.RedisCluster(host="localhost", port=6379)
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="custom parent"):
+        pipeline = rc.pipeline()
+        pipeline.get("foo")
+        pipeline.set("bar", 1)
+        pipeline.set("baz", 2)
+        pipeline.execute()
+    bugtracking.flush()
+
+    # on initializing a RedisCluster, a COMMAND call may be emitted
+    payloads = [item.payload for item in items]
+    parent_span = payloads[-1]
+    redis_spans = payloads[:-1]
+    assert parent_span["name"] == "custom parent"
+    assert len(redis_spans) in (1, 2)
+    assert len(redis_spans) == 1 or redis_spans[0]["name"] == "COMMAND"
+
+    pipeline_span = redis_spans[-1]
+    assert pipeline_span["name"] == "redis.pipeline.execute"
+    attrs = pipeline_span["attributes"]
+    assert attrs[ATTRIBUTE.SENTRY_OP] == OP.DB_QUERY
+    assert attrs[ATTRIBUTE.DB_SYSTEM_NAME] == "redis"
+    assert attrs[ATTRIBUTE.DB_DRIVER_NAME] == "redis-py"
+    # ClusterNode converts localhost to 127.0.0.1
+    assert attrs[ATTRIBUTE.SERVER_ADDRESS] == "127.0.0.1"
+    assert attrs[ATTRIBUTE.SERVER_PORT] == 6379
+
+
+def test_rediscluster_span_origin(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[RedisIntegration()],
+        traces_sample_rate=1.0,
+    )
+
+    rc = redis.RedisCluster(host="localhost", port=6379)
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        # default case
+        rc.set("somekey", "somevalue")
+
+        # pipeline
+        pipeline = rc.pipeline(transaction=False)
+        pipeline.get("somekey")
+        pipeline.set("anotherkey", 1)
+        pipeline.execute()
+
+    bugtracking.flush()
+
+    payloads = [item.payload for item in items]
+    parent_span = payloads[-1]
+    redis_spans = payloads[:-1]
+
+    assert parent_span["name"] == "custom parent"
+    assert parent_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "manual"
+    assert len(redis_spans) >= 2
+
+    for span in redis_spans:
+        assert span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.db.redis"

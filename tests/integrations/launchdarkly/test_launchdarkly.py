@@ -1,0 +1,219 @@
+import concurrent.futures as cf
+
+import ldclient
+import pytest
+from ldclient.config import Config
+from ldclient.context import Context
+from ldclient.integrations.test_data import TestData
+
+import bugtracking
+from bugtracking.integrations import DidNotEnable
+from bugtracking.integrations.launchdarkly import LaunchDarklyIntegration
+
+
+def test_launchdarkly_integration(sentry_init, capture_events, uninstall_integration):
+    td = TestData.data_source()
+    td.update(td.flag("hello").variation_for_all(True))
+    td.update(td.flag("world").variation_for_all(True))
+    config = Config(
+        "sdk-key", update_processor_class=td, diagnostic_opt_out=True, send_events=False
+    )
+
+    uninstall_integration(LaunchDarklyIntegration.identifier)
+    ldclient.set_config(config)
+    sentry_init(integrations=[LaunchDarklyIntegration()])
+    client = ldclient.get()
+
+    # Evaluate
+    client.variation("hello", Context.create("my-org", "organization"), False)
+    client.variation("world", Context.create("user1", "user"), False)
+    client.variation("other", Context.create("user2", "user"), False)
+
+    events = capture_events()
+    bugtracking.capture_exception(Exception("something wrong!"))
+
+    assert len(events) == 1
+    assert events[0]["contexts"]["flags"] == {
+        "values": [
+            {"flag": "hello", "result": True},
+            {"flag": "world", "result": True},
+            {"flag": "other", "result": False},
+        ]
+    }
+
+
+def test_launchdarkly_integration_threaded(
+    sentry_init, capture_events, uninstall_integration
+):
+    td = TestData.data_source()
+    td.update(td.flag("hello").variation_for_all(True))
+    td.update(td.flag("world").variation_for_all(True))
+    config = Config(
+        "sdk-key",
+        update_processor_class=td,
+        diagnostic_opt_out=True,  # Disable background requests as we aren't using a server.
+        send_events=False,
+    )
+    ldclient.set_config(config)
+    client = ldclient.get()
+    context = Context.create("user1")
+
+    uninstall_integration(LaunchDarklyIntegration.identifier)
+    sentry_init(integrations=[LaunchDarklyIntegration()])
+    events = capture_events()
+
+    def task(flag_key):
+        # Creates a new isolation scope for the thread.
+        # This means the evaluations in each task are captured separately.
+        with bugtracking.isolation_scope():
+            client.variation(flag_key, context, False)
+            # use a tag to identify to identify events later on
+            bugtracking.set_tag("task_id", flag_key)
+            bugtracking.capture_exception(Exception("something wrong!"))
+
+    # Capture an eval before we split isolation scopes.
+    client.variation("hello", context, False)
+
+    with cf.ThreadPoolExecutor(max_workers=2) as pool:
+        pool.map(task, ["world", "other"])
+
+    # Capture error in original scope
+    bugtracking.set_tag("task_id", "0")
+    bugtracking.capture_exception(Exception("something wrong!"))
+
+    assert len(events) == 3
+    events.sort(key=lambda e: e["tags"]["task_id"])
+
+    assert events[0]["contexts"]["flags"] == {
+        "values": [
+            {"flag": "hello", "result": True},
+        ]
+    }
+    assert events[1]["contexts"]["flags"] == {
+        "values": [
+            {"flag": "hello", "result": True},
+            {"flag": "other", "result": False},
+        ]
+    }
+    assert events[2]["contexts"]["flags"] == {
+        "values": [
+            {"flag": "hello", "result": True},
+            {"flag": "world", "result": True},
+        ]
+    }
+
+
+def test_launchdarkly_integration_asyncio(
+    sentry_init, capture_events, uninstall_integration
+):
+    """Assert concurrently evaluated flags do not pollute one another."""
+
+    uninstall_integration(LaunchDarklyIntegration.identifier)
+
+    asyncio = pytest.importorskip("asyncio")
+
+    td = TestData.data_source()
+    td.update(td.flag("hello").variation_for_all(True))
+    td.update(td.flag("world").variation_for_all(True))
+    config = Config(
+        "sdk-key",
+        update_processor_class=td,
+        diagnostic_opt_out=True,  # Disable background requests as we aren't using a server.
+        send_events=False,
+    )
+    ldclient.set_config(config)
+    client = ldclient.get()
+    context = Context.create("user1")
+
+    sentry_init(integrations=[LaunchDarklyIntegration()])
+    events = capture_events()
+
+    async def task(flag_key):
+        with bugtracking.isolation_scope():
+            client.variation(flag_key, context, False)
+            # use a tag to identify to identify events later on
+            bugtracking.set_tag("task_id", flag_key)
+            bugtracking.capture_exception(Exception("something wrong!"))
+
+    async def runner():
+        return asyncio.gather(task("world"), task("other"))
+
+    # Capture an eval before we split isolation scopes.
+    client.variation("hello", context, False)
+
+    asyncio.run(runner())
+
+    # Capture error in original scope
+    bugtracking.set_tag("task_id", "0")
+    bugtracking.capture_exception(Exception("something wrong!"))
+
+    assert len(events) == 3
+    events.sort(key=lambda e: e["tags"]["task_id"])
+
+    assert events[0]["contexts"]["flags"] == {
+        "values": [
+            {"flag": "hello", "result": True},
+        ]
+    }
+    assert events[1]["contexts"]["flags"] == {
+        "values": [
+            {"flag": "hello", "result": True},
+            {"flag": "other", "result": False},
+        ]
+    }
+    assert events[2]["contexts"]["flags"] == {
+        "values": [
+            {"flag": "hello", "result": True},
+            {"flag": "world", "result": True},
+        ]
+    }
+
+
+def test_launchdarkly_integration_did_not_enable(uninstall_integration):
+    # set_config wasn't called.
+    ldclient._reset_client()
+    try:
+        ldclient.__lock.lock()
+        ldclient.__config = None
+    finally:
+        ldclient.__lock.unlock()
+
+    uninstall_integration(LaunchDarklyIntegration.identifier)
+
+    with pytest.raises(DidNotEnable):
+        bugtracking.init(
+            integrations=[LaunchDarklyIntegration()],
+        )
+
+
+def test_launchdarkly_span_integration(
+    sentry_init,
+    capture_items,
+    uninstall_integration,
+):
+    td = TestData.data_source()
+    td.update(td.flag("hello").variation_for_all(True))
+    config = Config(
+        "sdk-key", update_processor_class=td, diagnostic_opt_out=True, send_events=False
+    )
+
+    uninstall_integration(LaunchDarklyIntegration.identifier)
+    ldclient.set_config(config)
+    sentry_init(
+        traces_sample_rate=1.0,
+        integrations=[LaunchDarklyIntegration()],
+    )
+    client = ldclient.get()
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="bar"):
+        client.variation("hello", Context.create("my-org", "organization"), False)
+        client.variation("other", Context.create("my-org", "organization"), False)
+
+    bugtracking.flush()
+
+    assert len(items) == 1
+    span = items[0].payload
+    assert span["attributes"]["flag.evaluation.hello"] is True
+    assert span["attributes"]["flag.evaluation.other"] is False

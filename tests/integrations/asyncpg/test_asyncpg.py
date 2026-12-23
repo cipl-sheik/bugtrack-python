@@ -1,0 +1,1112 @@
+"""
+Tests need pytest-asyncio installed.
+
+Tests need a local postgresql instance running, this can best be done using
+```sh
+docker run --rm --name some-postgres -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=sentry -d -p 5432:5432 postgres
+```
+
+The tests use the following credentials to establish a database connection.
+"""
+
+import datetime
+import os
+from contextlib import contextmanager
+from datetime import timezone
+from unittest import mock
+
+import asyncpg
+import pytest
+import pytest_asyncio
+from asyncpg import Connection, connect
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+from bugtracking import capture_message
+from bugtracking.consts import OP
+from bugtracking.integrations.asyncpg import AsyncPGIntegration
+from bugtracking.tracing_utils import record_sql_queries
+from tests.conftest import ApproxDict
+
+PG_HOST = os.getenv("SENTRY_PYTHON_TEST_POSTGRES_HOST", "localhost")
+PG_PORT = int(os.getenv("SENTRY_PYTHON_TEST_POSTGRES_PORT", "5432"))
+PG_USER = os.getenv("SENTRY_PYTHON_TEST_POSTGRES_USER", "postgres")
+PG_PASSWORD = os.getenv("SENTRY_PYTHON_TEST_POSTGRES_PASSWORD", "sentry")
+PG_NAME_BASE = os.getenv("SENTRY_PYTHON_TEST_POSTGRES_NAME", "postgres")
+
+
+def _get_db_name():
+    pid = os.getpid()
+    return f"{PG_NAME_BASE}_{pid}"
+
+
+PG_NAME = _get_db_name()
+
+PG_CONNECTION_URI = "postgresql://{}:{}@{}/{}".format(
+    PG_USER, PG_PASSWORD, PG_HOST, PG_NAME
+)
+CRUMBS_CONNECT = {
+    "category": "query",
+    "data": ApproxDict(
+        {
+            "sentry.op": "db",
+            "sentry.origin": "auto.db.asyncpg",
+            "db.system.name": "postgresql",
+            "db.namespace": PG_NAME,
+            "db.user": PG_USER,
+            "db.driver.name": "asyncpg",
+            "server.address": PG_HOST,
+            "server.port": PG_PORT,
+        }
+    ),
+    "message": "connect",
+    "type": "default",
+}
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _clean_pg():
+    # Create the test database if it doesn't exist
+    default_conn = await connect(
+        "postgresql://{}:{}@{}".format(PG_USER, PG_PASSWORD, PG_HOST)
+    )
+    try:
+        # Check if database exists, create if not
+        result = await default_conn.fetchval(
+            "SELECT 1 FROM pg_database WHERE datname = $1", PG_NAME
+        )
+        if not result:
+            await default_conn.execute(f'CREATE DATABASE "{PG_NAME}"')
+    finally:
+        await default_conn.close()
+
+    # Now connect to our test database and set up the table
+    conn = await connect(PG_CONNECTION_URI)
+    await conn.execute("DROP TABLE IF EXISTS users")
+    await conn.execute(
+        """
+            CREATE TABLE users(
+                id serial PRIMARY KEY,
+                name text,
+                password text,
+                dob date
+            )
+        """
+    )
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_connect(
+    sentry_init,
+    capture_items,
+) -> None:
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        data_collection={"database_query_data": True},
+    )
+
+    items = capture_items("event")
+
+    conn: Connection = await connect(PG_CONNECTION_URI)
+
+    await conn.close()
+
+    capture_message("hi")
+
+    event = items[0].payload
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    expected_crumbs_connect = CRUMBS_CONNECT
+    assert event["breadcrumbs"]["values"] == [expected_crumbs_connect]
+
+
+@pytest.mark.asyncio
+async def test_execute(
+    sentry_init,
+    capture_items,
+) -> None:
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        data_collection={"database_query_data": True},
+    )
+
+    items = capture_items("event")
+
+    conn: Connection = await connect(PG_CONNECTION_URI)
+
+    await conn.execute(
+        "INSERT INTO users(name, password, dob) VALUES ('Alice', 'pw', '1990-12-25')",
+    )
+
+    await conn.execute(
+        "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+        "Bob",
+        "secret_pw",
+        datetime.date(1984, 3, 1),
+    )
+
+    row = await conn.fetchrow("SELECT * FROM users WHERE name = $1", "Bob")
+    assert row == (2, "Bob", "secret_pw", datetime.date(1984, 3, 1))
+
+    row = await conn.fetchrow("SELECT * FROM users WHERE name = 'Bob'")
+    assert row == (2, "Bob", "secret_pw", datetime.date(1984, 3, 1))
+
+    await conn.close()
+
+    capture_message("hi")
+
+    event = items[0].payload
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    expected_crumbs_connect = CRUMBS_CONNECT
+    assert event["breadcrumbs"]["values"] == [
+        expected_crumbs_connect,
+        {
+            "category": "query",
+            "data": {},
+            "message": "INSERT INTO users(name, password, dob) VALUES ('Alice', 'pw', '1990-12-25')",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {
+                "db.params": ["Bob", "secret_pw", "datetime.date(1984, 3, 1)"],
+                "db.paramstyle": "format",
+            },
+            "message": "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {"db.params": ["Bob"], "db.paramstyle": "format"},
+            "message": "SELECT * FROM users WHERE name = $1",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {},
+            "message": "SELECT * FROM users WHERE name = 'Bob'",
+            "type": "default",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execute_many(
+    sentry_init,
+    capture_items,
+) -> None:
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        data_collection={"database_query_data": True},
+    )
+
+    items = capture_items("event")
+
+    conn: Connection = await connect(PG_CONNECTION_URI)
+
+    await conn.executemany(
+        "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+        [
+            ("Bob", "secret_pw", datetime.date(1984, 3, 1)),
+            ("Alice", "pw", datetime.date(1990, 12, 25)),
+        ],
+    )
+
+    await conn.close()
+
+    capture_message("hi")
+
+    event = items[0].payload
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    assert event["breadcrumbs"]["values"] == [
+        CRUMBS_CONNECT,
+        {
+            "category": "query",
+            "data": {
+                "db.params": [
+                    ["Bob", "secret_pw", "datetime.date(1984, 3, 1)"],
+                    ["Alice", "pw", "datetime.date(1990, 12, 25)"],
+                ],
+                "db.paramstyle": "format",
+                "db.executemany": True,
+            },
+            "message": "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            "type": "default",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cursor(sentry_init, capture_events) -> None:
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        data_collection={"database_query_data": True},
+    )
+    events = capture_events()
+
+    conn: Connection = await connect(PG_CONNECTION_URI)
+
+    await conn.executemany(
+        "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+        [
+            ("Bob", "secret_pw", datetime.date(1984, 3, 1)),
+            ("Alice", "pw", datetime.date(1990, 12, 25)),
+        ],
+    )
+
+    async with conn.transaction():
+        # Postgres requires non-scrollable cursors to be created
+        # and used in a transaction.
+        async for record in conn.cursor(
+            "SELECT * FROM users WHERE dob > $1", datetime.date(1970, 1, 1)
+        ):
+            pass
+
+    await conn.close()
+
+    capture_message("hi")
+
+    (event,) = events
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    assert event["breadcrumbs"]["values"] == [
+        CRUMBS_CONNECT,
+        {
+            "category": "query",
+            "data": {
+                "db.params": [
+                    ["Bob", "secret_pw", "datetime.date(1984, 3, 1)"],
+                    ["Alice", "pw", "datetime.date(1990, 12, 25)"],
+                ],
+                "db.paramstyle": "format",
+                "db.executemany": True,
+            },
+            "message": "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            "type": "default",
+        },
+        {"category": "query", "data": {}, "message": "BEGIN;", "type": "default"},
+        {
+            "category": "query",
+            "data": {"db.cursor": mock.ANY},
+            "message": "SELECT * FROM users WHERE dob > $1",
+            "type": "default",
+        },
+        {"category": "query", "data": {}, "message": "COMMIT;", "type": "default"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cursor_manual(sentry_init, capture_events) -> None:
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        data_collection={"database_query_data": True},
+    )
+    events = capture_events()
+
+    conn: Connection = await connect(PG_CONNECTION_URI)
+
+    await conn.executemany(
+        "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+        [
+            ("Bob", "secret_pw", datetime.date(1984, 3, 1)),
+            ("Alice", "pw", datetime.date(1990, 12, 25)),
+        ],
+    )
+    #
+    async with conn.transaction():
+        # Postgres requires non-scrollable cursors to be created
+        # and used in a transaction.
+        cur = await conn.cursor(
+            "SELECT * FROM users WHERE dob > $1", datetime.date(1970, 1, 1)
+        )
+        await cur.fetchrow()
+        while await cur.forward(1):
+            await cur.fetchrow()
+
+    await conn.close()
+
+    capture_message("hi")
+
+    (event,) = events
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    assert event["breadcrumbs"]["values"] == [
+        CRUMBS_CONNECT,
+        {
+            "category": "query",
+            "data": {
+                "db.params": [
+                    ["Bob", "secret_pw", "datetime.date(1984, 3, 1)"],
+                    ["Alice", "pw", "datetime.date(1990, 12, 25)"],
+                ],
+                "db.paramstyle": "format",
+                "db.executemany": True,
+            },
+            "message": "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            "type": "default",
+        },
+        {"category": "query", "data": {}, "message": "BEGIN;", "type": "default"},
+        {
+            "category": "query",
+            "data": {"db.cursor": mock.ANY},
+            "message": "SELECT * FROM users WHERE dob > $1",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {"db.cursor": mock.ANY},
+            "message": "SELECT * FROM users WHERE dob > $1",
+            "type": "default",
+        },
+        {"category": "query", "data": {}, "message": "COMMIT;", "type": "default"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_prepared_stmt(sentry_init, capture_events) -> None:
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        data_collection={"database_query_data": True},
+    )
+    events = capture_events()
+
+    conn: Connection = await connect(PG_CONNECTION_URI)
+
+    await conn.executemany(
+        "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+        [
+            ("Bob", "secret_pw", datetime.date(1984, 3, 1)),
+            ("Alice", "pw", datetime.date(1990, 12, 25)),
+        ],
+    )
+
+    stmt = await conn.prepare("SELECT * FROM users WHERE name = $1")
+
+    await stmt.fetchval("Bob")
+    await stmt.fetchval("Alice")
+
+    await conn.close()
+
+    capture_message("hi")
+
+    (event,) = events
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    assert event["breadcrumbs"]["values"] == [
+        CRUMBS_CONNECT,
+        {
+            "category": "query",
+            "data": {
+                "db.params": [
+                    ["Bob", "secret_pw", "datetime.date(1984, 3, 1)"],
+                    ["Alice", "pw", "datetime.date(1990, 12, 25)"],
+                ],
+                "db.paramstyle": "format",
+                "db.executemany": True,
+            },
+            "message": "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {},
+            "message": "SELECT * FROM users WHERE name = $1",
+            "type": "default",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_connection_pool(sentry_init, capture_events) -> None:
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        data_collection={"database_query_data": True},
+    )
+    events = capture_events()
+
+    pool_size = 2
+
+    pool = await asyncpg.create_pool(
+        PG_CONNECTION_URI, min_size=pool_size, max_size=pool_size
+    )
+
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            "Bob",
+            "secret_pw",
+            datetime.date(1984, 3, 1),
+        )
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM users WHERE name = $1", "Bob")
+        assert row == (1, "Bob", "secret_pw", datetime.date(1984, 3, 1))
+
+    await pool.close()
+
+    capture_message("hi")
+
+    (event,) = events
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    assert event["breadcrumbs"]["values"] == [
+        # The connection pool opens pool_size connections so we have the crumbs pool_size times
+        *[CRUMBS_CONNECT] * pool_size,
+        {
+            "category": "query",
+            "data": {
+                "db.params": ["Bob", "secret_pw", "datetime.date(1984, 3, 1)"],
+                "db.paramstyle": "format",
+            },
+            "message": "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {},
+            "message": "SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {"db.params": ["Bob"], "db.paramstyle": "format"},
+            "message": "SELECT * FROM users WHERE name = $1",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {},
+            "message": "SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;",
+            "type": "default",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_query_source_disabled(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=False,
+        db_query_source_threshold_ms=0,
+    )
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+
+        await conn.execute(
+            "INSERT INTO users(name, password, dob) VALUES ('Alice', 'secret', '1990-12-25')",
+        )
+
+        await conn.close()
+
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+
+    assert len(spans) == 3
+
+    connect_span = spans[0]
+    insert_span = spans[1]
+    segment = spans[2]
+
+    assert segment["name"] == "test_segment"
+    assert insert_span["name"].startswith("INSERT INTO")
+    assert connect_span["name"] == "connect"
+    data = insert_span.get("attributes", {})
+
+    assert ATTRIBUTE.CODE_LINENO not in data
+    assert ATTRIBUTE.CODE_NAMESPACE not in data
+    assert ATTRIBUTE.CODE_FILEPATH not in data
+    assert ATTRIBUTE.CODE_FUNCTION not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enable_db_query_source", [None, True])
+async def test_query_source_enabled(
+    sentry_init,
+    capture_items,
+    enable_db_query_source,
+):
+    sentry_options = {
+        "integrations": [AsyncPGIntegration()],
+        "traces_sample_rate": 1.0,
+        "db_query_source_threshold_ms": 0,
+    }
+    if enable_db_query_source is not None:
+        sentry_options["enable_db_query_source"] = enable_db_query_source
+
+    sentry_init(**sentry_options)
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+
+        await conn.execute(
+            "INSERT INTO users(name, password, dob) VALUES ('Alice', 'secret', '1990-12-25')",
+        )
+
+        await conn.close()
+
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+
+    assert len(spans) == 3
+
+    connect_span = spans[0]
+    insert_span = spans[1]
+    segment = spans[2]
+
+    assert segment["name"] == "test_segment"
+    assert insert_span["name"].startswith("INSERT INTO")
+    assert connect_span["name"] == "connect"
+
+    _assert_query_source(insert_span, "test_query_source_enabled")
+
+
+@pytest.mark.asyncio
+async def test_query_source_with_module_in_search_path(
+    sentry_init,
+    capture_items,
+):
+    """
+    Test that query source is relative to the path of the module it ran in
+    """
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=0,
+    )
+
+    from asyncpg_helpers.helpers import execute_query_in_connection
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+
+        await execute_query_in_connection(
+            "INSERT INTO users(name, password, dob) VALUES ('Alice', 'secret', '1990-12-25')",
+            conn,
+        )
+
+        await conn.close()
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+
+    assert len(spans) == 3
+
+    connect_span = spans[0]
+    insert_span = spans[1]
+    segment = spans[2]
+
+    assert segment["name"] == "test_segment"
+    assert insert_span["name"].startswith("INSERT INTO")
+    assert connect_span["name"] == "connect"
+    data = insert_span.get("attributes", {})
+
+    assert ATTRIBUTE.CODE_LINE_NUMBER in data
+    assert ATTRIBUTE.CODE_FILE_PATH in data
+    assert ATTRIBUTE.CODE_NAMESPACE in data
+    assert ATTRIBUTE.CODE_FUNCTION in data
+
+    assert type(data.get(ATTRIBUTE.CODE_LINE_NUMBER)) == int
+    assert data.get(ATTRIBUTE.CODE_LINE_NUMBER) > 0
+    assert data.get(ATTRIBUTE.CODE_FILE_PATH) == "asyncpg_helpers/helpers.py"
+    assert data.get(ATTRIBUTE.CODE_NAMESPACE) == "asyncpg_helpers.helpers"
+
+    is_relative_path = data.get(ATTRIBUTE.CODE_FILE_PATH)[0] != os.sep
+    assert is_relative_path
+
+    assert data.get(ATTRIBUTE.CODE_FUNCTION) == "execute_query_in_connection"
+
+
+@pytest.mark.asyncio
+async def test_no_query_source_if_duration_too_short(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=100000,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+
+        await conn.execute(
+            "INSERT INTO users(name, password, dob) VALUES ('Alice', 'secret', '1990-12-25')",
+        )
+
+        await conn.close()
+
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+
+    assert len(spans) == 3
+
+    connect_span = spans[0]
+    insert_span = spans[1]
+    segment = spans[2]
+
+    assert segment["name"] == "test_segment"
+    assert insert_span["name"].startswith("INSERT INTO")
+    assert connect_span["name"] == "connect"
+    data = insert_span.get("attributes", {})
+
+    assert ATTRIBUTE.CODE_LINENO not in data
+    assert ATTRIBUTE.CODE_NAMESPACE not in data
+    assert ATTRIBUTE.CODE_FILEPATH not in data
+    assert ATTRIBUTE.CODE_FUNCTION not in data
+
+
+@pytest.mark.asyncio
+async def test_query_source_if_duration_over_threshold(sentry_init, capture_items):
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=100,
+    )
+
+    items = capture_items()
+
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+
+        @contextmanager
+        def fake_record_sql_queries(*args, **kwargs):
+            with record_sql_queries(*args, **kwargs) as span:
+                span._start_timestamp = datetime.datetime(
+                    2024, 1, 1, microsecond=0, tzinfo=timezone.utc
+                )
+                yield span
+
+        with mock.patch(
+            "bugtracking.integrations.asyncpg.record_sql_queries",
+            fake_record_sql_queries,
+        ):
+            await conn.execute(
+                "INSERT INTO users(name, password, dob) VALUES ('Alice', 'secret', '1990-12-25')",
+            )
+
+        await conn.close()
+
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+
+    assert len(spans) == 3
+
+    connect_span = spans[0]
+    insert_span = spans[1]
+    segment = spans[2]
+
+    assert segment["name"] == "test_segment"
+    assert insert_span["name"].startswith("INSERT INTO")
+    assert connect_span["name"] == "connect"
+
+    _assert_query_source(insert_span, "test_query_source_if_duration_over_threshold")
+
+
+@pytest.mark.asyncio
+async def test_span_origin(sentry_init, capture_items):
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+    )
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+
+        await conn.execute("SELECT 1")
+        await conn.fetchrow("SELECT 2")
+        await conn.close()
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+
+    assert len(spans) == 4
+
+    connect_span = spans[0]
+    select1_span = spans[1]
+    select2_span = spans[2]
+    segment = spans[3]
+
+    assert segment["name"] == "test_segment"
+    assert connect_span["name"] == "connect"
+    assert select1_span["name"] == "SELECT 1"
+    assert select2_span["name"] == "SELECT 2"
+
+    assert segment["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "manual"
+    assert connect_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.db.asyncpg"
+    assert select1_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.db.asyncpg"
+    assert select2_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.db.asyncpg"
+
+
+@pytest.mark.asyncio
+async def test_multiline_query_description_normalized(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+    )
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+        await conn.execute(
+            """
+            SELECT
+                id,
+                name
+            FROM
+                users
+            WHERE
+                name = 'Alice'
+            """
+        )
+        await conn.close()
+
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+
+    assert len(spans) == 3
+
+    connect_span = spans[0]
+    select_span = spans[1]
+    segment = spans[2]
+
+    assert segment["name"] == "test_segment"
+    assert connect_span["name"] == "connect"
+    assert select_span["name"] == "SELECT id, name FROM users WHERE name = 'Alice'"
+
+
+def _assert_query_source(span, expected_function):
+    data = span.get("attributes", {})
+
+    assert ATTRIBUTE.CODE_LINE_NUMBER in data
+    assert ATTRIBUTE.CODE_FILE_PATH in data
+    assert ATTRIBUTE.CODE_NAMESPACE in data
+    assert ATTRIBUTE.CODE_FUNCTION in data
+
+    assert type(data.get(ATTRIBUTE.CODE_LINE_NUMBER)) == int
+    assert data.get(ATTRIBUTE.CODE_LINE_NUMBER) > 0
+    assert data[ATTRIBUTE.CODE_NAMESPACE] == "tests.integrations.asyncpg.test_asyncpg"
+    assert data.get(ATTRIBUTE.CODE_FILE_PATH).endswith(
+        "tests/integrations/asyncpg/test_asyncpg.py"
+    )
+    assert data.get(ATTRIBUTE.CODE_FILE_PATH)[0] != os.sep
+    assert data[ATTRIBUTE.CODE_FUNCTION] == expected_function
+
+
+@pytest.mark.asyncio
+async def test_query_source_execute(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=0,
+    )
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+        await conn.execute(
+            "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            "Alice",
+            "pw",
+            datetime.date(1990, 12, 25),
+        )
+        await conn.close()
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+    assert len(spans) == 3
+
+    connect_span = spans[0]
+    query_span = spans[1]
+    segment = spans[2]
+
+    assert connect_span["name"] == "connect"
+    assert query_span["name"].startswith("INSERT INTO")
+    assert segment["name"] == "test_segment"
+    assert segment["is_segment"] is True
+
+    _assert_query_source(query_span, "test_query_source_execute")
+
+
+@pytest.mark.asyncio
+async def test_query_source_executemany(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=0,
+    )
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+        await conn.executemany(
+            "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            [("Bob", "secret_pw", datetime.date(1984, 3, 1))],
+        )
+        await conn.close()
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+    assert len(spans) == 3
+
+    connect_span = spans[0]
+    query_span = spans[1]
+    segment = spans[2]
+
+    assert connect_span["name"] == "connect"
+    assert query_span["name"].startswith("INSERT INTO")
+    assert segment["name"] == "test_segment"
+
+    _assert_query_source(query_span, "test_query_source_executemany")
+
+
+@pytest.mark.asyncio
+async def test_query_source_prepare(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=0,
+    )
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+        await conn.prepare("SELECT * FROM users WHERE name = $1")
+        await conn.close()
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+    assert len(spans) == 3
+    connect_span = spans[0]
+    query_span = spans[1]
+    segment = spans[2]
+
+    assert connect_span["name"] == "connect"
+    assert query_span["name"] == "SELECT * FROM users WHERE name = $1"
+    assert segment["name"] == "test_segment"
+
+    assert (
+        query_span["attributes"][ATTRIBUTE.DB_QUERY_TEXT]
+        == "SELECT * FROM users WHERE name = $1"
+    )
+
+    _assert_query_source(query_span, "test_query_source_prepare")
+
+
+@pytest.mark.asyncio
+async def test_cursor_iteration_creates_db_cursor_iter_spans(
+    sentry_init,
+    capture_items,
+) -> None:
+    """
+    Regression test for https://github.com/getsentry/sentry-python/issues/6576
+
+    When iterating a server-side cursor with a small prefetch, asyncpg fetches
+    rows in batches. Each batch triggers BaseCursor._bind_exec (on first query) and
+    BaseCursor._exec (second query onwards) through CursorIterator.__anext__, which creates a
+    span with the same query description. The resulting burst of identical spans
+    causes Sentry's N+1 query detector to raise a false positive.
+
+    To mitigate, we set the "op"/"sentry.op" to `db.cursor.iter` instead of `db`
+    so that the sentry backend can exclude these spans from n+1 detection.
+    """
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+
+        await conn.executemany(
+            "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            [(f"user-{i}", "pw", datetime.date(1990, 1, 1)) for i in range(20)],
+        )
+
+        async with conn.transaction():
+            async for _record in conn.cursor("SELECT * FROM users", prefetch=5):
+                pass
+
+        await conn.close()
+
+    bugtracking.flush()
+
+    cursor_iter_spans = [
+        item.payload
+        for item in items
+        if item.payload.get("name") == "SELECT * FROM users"
+    ]
+
+    assert len(cursor_iter_spans) == 5
+    for span in cursor_iter_spans:
+        assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.DB_CURSOR_ITERATOR
+        assert span["attributes"][ATTRIBUTE.DB_QUERY_TEXT] == "SELECT * FROM users"
+
+
+@pytest.mark.asyncio
+async def test_cursor_fetch_methods_create_spans(
+    sentry_init,
+    capture_items,
+) -> None:
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=0,
+    )
+
+    items = capture_items()
+
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+
+        await conn.executemany(
+            "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)",
+            [
+                ("Bob", "secret_pw", datetime.date(1984, 3, 1)),
+                ("Alice", "pw", datetime.date(1990, 12, 25)),
+            ],
+        )
+
+        async with conn.transaction():
+            cur = await conn.cursor(
+                "SELECT * FROM users WHERE dob > $1", datetime.date(1970, 1, 1)
+            )
+            # These exercise the `_exec` patch
+            await cur.fetchrow()
+            await cur.fetchrow()
+
+        await conn.close()
+
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+
+    assert len(spans) == 7
+
+    connect_span = spans[0]
+    executemany_span = spans[1]
+    begin_span = spans[2]
+    fetchrow_span_1 = spans[3]
+    fetchrow_span_2 = spans[4]
+    commit_span = spans[5]
+    _segment_span = spans[6]
+
+    assert connect_span["name"] == "connect"
+    assert (
+        executemany_span["name"]
+        == "INSERT INTO users(name, password, dob) VALUES($1, $2, $3)"
+    )
+    assert begin_span["name"] == "BEGIN;"
+    assert fetchrow_span_1["name"] == "SELECT * FROM users WHERE dob > $1"
+    assert fetchrow_span_2["name"] == "SELECT * FROM users WHERE dob > $1"
+    assert commit_span["name"] == "COMMIT;"
+
+    assert (
+        fetchrow_span_1["attributes"][ATTRIBUTE.DB_QUERY_TEXT]
+        == "SELECT * FROM users WHERE dob > $1"
+    )
+    assert (
+        fetchrow_span_2["attributes"][ATTRIBUTE.DB_QUERY_TEXT]
+        == "SELECT * FROM users WHERE dob > $1"
+    )
+
+    for span in (fetchrow_span_1, fetchrow_span_2):
+        assert span["attributes"][ATTRIBUTE.DB_SYSTEM_NAME] == "postgresql"
+        assert span["attributes"][ATTRIBUTE.DB_DRIVER_NAME] == "asyncpg"
+        assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.DB_CURSOR_FETCH
+        assert span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.db.asyncpg"
+
+        _assert_query_source(
+            span,
+            "test_cursor_fetch_methods_create_spans",
+        )
+
+
+@pytest.mark.asyncio
+async def test_ignore_spans_db_attributes(sentry_init, capture_items) -> None:
+    sentry_init(
+        integrations=[AsyncPGIntegration()],
+        traces_sample_rate=1.0,
+        ignore_spans=[
+            {"name": "SELECT 1", "attributes": {"db.namespace": PG_NAME}},
+            {"name": "SELECT 2", "attributes": {"db.namespace": PG_NAME}},
+        ],
+    )
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="test_segment"):
+        conn: Connection = await connect(PG_CONNECTION_URI)
+
+        await conn.fetch("SELECT 1")
+        await conn.fetch("SELECT 3")
+
+        async with conn.transaction():
+            async for _ in conn.cursor("SELECT 2"):
+                pass
+
+        await conn.close()
+
+    bugtracking.flush()
+
+    db_span_names = {
+        item.payload["name"]
+        for item in items
+        if item.payload["attributes"].get("sentry.origin") == "auto.db.asyncpg"
+    }
+    assert "SELECT 3" in db_span_names
+    assert "SELECT 1" not in db_span_names
+    assert "SELECT 2" not in db_span_names

@@ -1,0 +1,4 @@
+include LICENSE
+include bugtracking/py.typed
+include bugtracking/SETUP_CHECKLIST.md
+graft tests

@@ -1,0 +1,913 @@
+import os
+import sys
+import time
+from unittest import mock
+
+import pytest
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+import bugtracking.logger
+from bugtracking import get_client
+from bugtracking.consts import VERSION
+
+
+def test_logs_enabled_by_default(sentry_init, capture_envelopes):
+    sentry_init()
+
+    envelopes = capture_envelopes()
+
+    bugtracking.logger.trace("This is a 'trace' log.")
+    bugtracking.logger.debug("This is a 'debug' log...")
+    bugtracking.logger.info("This is a 'info' log...")
+    bugtracking.logger.warning("This is a 'warning' log...")
+    bugtracking.logger.error("This is a 'error' log...")
+    bugtracking.logger.fatal("This is a 'fatal' log...")
+
+    bugtracking.flush()
+
+    assert envelopes
+
+
+def test_logs_basics(sentry_init, capture_items):
+    sentry_init()
+    items = capture_items("log")
+
+    bugtracking.logger.trace("This is a 'trace' log...")
+    bugtracking.logger.debug("This is a 'debug' log...")
+    bugtracking.logger.info("This is a 'info' log...")
+    bugtracking.logger.warning("This is a 'warn' log...")
+    bugtracking.logger.error("This is a 'error' log...")
+    bugtracking.logger.fatal("This is a 'fatal' log...")
+
+    get_client().flush()
+    logs = [item.payload for item in items]
+    assert logs[0]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "trace"
+    assert logs[0]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_NUMBER] == 1
+
+    assert logs[1]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "debug"
+    assert logs[1]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_NUMBER] == 5
+
+    assert logs[2]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "info"
+    assert logs[2]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_NUMBER] == 9
+
+    assert logs[3]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "warn"
+    assert logs[3]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_NUMBER] == 13
+
+    assert logs[4]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "error"
+    assert logs[4]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_NUMBER] == 17
+
+    assert logs[5]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "fatal"
+    assert logs[5]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_NUMBER] == 21
+
+
+def test_logs_before_send_log(sentry_init, capture_items):
+    before_log_called = False
+
+    def _before_log(record, hint):
+        nonlocal before_log_called
+
+        assert set(record.keys()) == {
+            "severity_text",
+            "severity_number",
+            "body",
+            "attributes",
+            "time_unix_nano",
+            "trace_id",
+            "span_id",
+        }
+
+        if record["severity_text"] in ["fatal", "error"]:
+            return None
+
+        before_log_called = True
+
+        return record
+
+    sentry_init(
+        before_send_log=_before_log,
+    )
+    items = capture_items("log")
+
+    bugtracking.logger.trace("This is a 'trace' log...")
+    bugtracking.logger.debug("This is a 'debug' log...")
+    bugtracking.logger.info("This is a 'info' log...")
+    bugtracking.logger.warning("This is a 'warning' log...")
+    bugtracking.logger.error("This is a 'error' log...")
+    bugtracking.logger.fatal("This is a 'fatal' log...")
+
+    get_client().flush()
+    logs = [item.payload for item in items]
+    assert len(logs) == 4
+
+    assert logs[0]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "trace"
+    assert logs[1]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "debug"
+    assert logs[2]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "info"
+    assert logs[3]["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] == "warn"
+    assert before_log_called is True
+
+
+@pytest.mark.tests_internal_exceptions
+def test_logs_before_send_log_raises_does_not_crash_application(
+    sentry_init, capture_items
+):
+    def _before_log(record, hint):
+        raise ValueError("before_send_log error")
+
+    sentry_init(
+        before_send_log=_before_log,
+    )
+    items = capture_items("log")
+
+    bugtracking.logger.error("This is an error log...")
+
+    get_client().flush()
+    logs = [item.payload for item in items]
+
+    # The exception in before_send_log is swallowed and the log is dropped.
+    assert not logs
+
+
+@pytest.mark.tests_internal_exceptions
+def test_logs_before_send_log_raises_records_callback_error(
+    sentry_init, capture_items, capture_record_lost_event_calls
+):
+    def _before_log(record, hint):
+        raise ValueError("before_send_log error")
+
+    sentry_init(before_send_log=_before_log)
+    items = capture_items("log")
+    record_lost_event_calls = capture_record_lost_event_calls()
+
+    bugtracking.logger.error("This is an error log...")
+
+    get_client().flush()
+
+    assert not items
+    (lost_event_call,) = [
+        call for call in record_lost_event_calls if call[0] == "callback_error"
+    ]
+    reason, data_category, item, quantity = lost_event_call
+    assert data_category == "log_item"
+    assert quantity == 1
+    assert item.type == "log"
+    assert item.headers["item_count"] == 1
+    assert item.payload.json["items"][0]["body"] == "This is an error log..."
+
+
+def test_logs_before_send_log_returns_none_records_before_send(
+    sentry_init, capture_items, capture_record_lost_event_calls
+):
+    def _before_log(record, hint):
+        return None
+
+    sentry_init(before_send_log=_before_log)
+    items = capture_items("log")
+    record_lost_event_calls = capture_record_lost_event_calls()
+
+    bugtracking.logger.error("This is an error log...")
+
+    get_client().flush()
+
+    assert not items
+    (lost_event_call,) = [
+        call for call in record_lost_event_calls if call[0] == "before_send"
+    ]
+    reason, data_category, item, quantity = lost_event_call
+    assert data_category == "log_item"
+    assert quantity == 1
+    assert item.type == "log"
+    assert item.headers["item_count"] == 1
+    assert item.payload.json["items"][0]["body"] == "This is an error log..."
+
+
+def test_logs_attributes(sentry_init, capture_items):
+    """
+    Passing arbitrary attributes to log messages.
+    """
+    sentry_init(server_name="test-server")
+    items = capture_items("log")
+
+    attrs = {
+        "attr_int": 1,
+        "attr_float": 2.0,
+        "attr_bool": True,
+        "attr_string": "string attribute",
+    }
+
+    bugtracking.logger.warning(
+        "The recorded value was '{my_var}'", my_var="some value", attributes=attrs
+    )
+
+    get_client().flush()
+    logs = [item.payload for item in items]
+    assert logs[0]["body"] == "The recorded value was 'some value'"
+
+    for k, v in attrs.items():
+        assert logs[0]["attributes"][k] == v
+    assert logs[0]["attributes"][ATTRIBUTE.SENTRY_ENVIRONMENT] == "production"
+    if bugtracking.get_client().options.get("release") is not None:
+        assert ATTRIBUTE.SENTRY_RELEASE in logs[0]["attributes"]
+    assert logs[0]["attributes"]["sentry.message.parameter.my_var"] == "some value"
+    assert logs[0]["attributes"][ATTRIBUTE.SERVER_ADDRESS] == "test-server"
+    assert logs[0]["attributes"][ATTRIBUTE.SENTRY_SDK_NAME].startswith("sentry.python")
+    assert logs[0]["attributes"][ATTRIBUTE.SENTRY_SDK_VERSION] == VERSION
+
+
+def test_logs_message_params(sentry_init, capture_items):
+    """
+    This is the official way of how to pass vars to log messages.
+    """
+    sentry_init()
+    items = capture_items("log")
+
+    bugtracking.logger.warning("The recorded value was '{int_var}'", int_var=1)
+    bugtracking.logger.warning("The recorded value was '{float_var}'", float_var=2.0)
+    bugtracking.logger.warning("The recorded value was '{bool_var}'", bool_var=False)
+    bugtracking.logger.warning(
+        "The recorded value was '{string_var}'", string_var="some string value"
+    )
+    bugtracking.logger.error(
+        "The recorded error was '{error}'", error=Exception("some error")
+    )
+    bugtracking.logger.warning("The recorded value was hardcoded.")
+
+    get_client().flush()
+    logs = [item.payload for item in items]
+
+    assert logs[0]["body"] == "The recorded value was '1'"
+    assert logs[0]["attributes"]["sentry.message.parameter.int_var"] == 1
+    assert (
+        logs[0]["attributes"][ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE]
+        == "The recorded value was '{int_var}'"
+    )
+
+    assert logs[1]["body"] == "The recorded value was '2.0'"
+    assert logs[1]["attributes"]["sentry.message.parameter.float_var"] == 2.0
+    assert (
+        logs[1]["attributes"][ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE]
+        == "The recorded value was '{float_var}'"
+    )
+
+    assert logs[2]["body"] == "The recorded value was 'False'"
+    assert logs[2]["attributes"]["sentry.message.parameter.bool_var"] is False
+    assert (
+        logs[2]["attributes"][ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE]
+        == "The recorded value was '{bool_var}'"
+    )
+
+    assert logs[3]["body"] == "The recorded value was 'some string value'"
+    assert (
+        logs[3]["attributes"]["sentry.message.parameter.string_var"]
+        == "some string value"
+    )
+    assert (
+        logs[3]["attributes"][ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE]
+        == "The recorded value was '{string_var}'"
+    )
+
+    assert logs[4]["body"] == "The recorded error was 'some error'"
+    assert (
+        logs[4]["attributes"]["sentry.message.parameter.error"]
+        == "Exception('some error')"
+    )
+    assert (
+        logs[4]["attributes"][ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE]
+        == "The recorded error was '{error}'"
+    )
+
+    assert logs[5]["body"] == "The recorded value was hardcoded."
+    assert ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE not in logs[5]["attributes"]
+
+
+def test_logs_lone_surrogates_replaced(sentry_init, capture_items):
+    sentry_init()
+    items = capture_items("log")
+
+    # What os.fsdecode returns for a non-UTF-8 file name on Linux and macOS
+    name = b"report-\xff.csv".decode("utf-8", "surrogateescape")
+
+    bugtracking.logger.info("opened {name}", name=name)
+    bugtracking.logger.info("valid: Grüße \U0001f600")
+
+    get_client().flush()
+    logs = [item.payload for item in items]
+
+    assert logs[0]["body"] == "opened report-\ufffd.csv"
+    assert logs[0]["attributes"]["sentry.message.parameter.name"] == "report-\ufffd.csv"
+
+    assert logs[1]["body"] == "valid: Grüße \U0001f600"
+
+
+def test_logs_tied_to_segments(sentry_init, capture_items):
+    """
+    Log messages are also tied to segments.
+    """
+    sentry_init(traces_sample_rate=1.0)
+    items = capture_items("log")
+
+    with bugtracking.start_span(name="test-segment") as sgmt:
+        bugtracking.logger.warning("This is a log tied to a segment")
+
+    bugtracking.flush()
+    logs = [item.payload for item in items]
+
+    assert "span_id" in logs[0]
+    assert logs[0]["span_id"] == sgmt.span_id
+
+
+def test_logs_no_span_id_without_active_span(sentry_init, capture_items):
+    """
+    Per the metrics spec, span_id is only attached when a span is active
+    when the telemetry is emitted. The propagation context's synthesized
+    span_id must not be used as a fallback.
+    """
+    sentry_init()
+    items = capture_items("log")
+
+    bugtracking.logger.warning("This is a log without an active span")
+
+    get_client().flush()
+    logs = [item.payload for item in items]
+    assert logs[0]["trace_id"] is not None
+    assert "span_id" not in logs[0]
+
+
+def test_logs_tied_to_spans(sentry_init, capture_items):
+    """
+    Log messages are also tied to spans.
+    """
+    sentry_init(traces_sample_rate=1.0)
+    items = capture_items("log")
+
+    with bugtracking.start_span(name="test-segment"):
+        with bugtracking.start_span(name="test-span") as span:
+            bugtracking.logger.warning("This is a log tied to a span")
+
+    bugtracking.flush()
+    logs = [item.payload for item in items]
+    assert logs[0]["span_id"] == span.span_id
+
+
+def test_auto_flush_logs_after_100(sentry_init, capture_envelopes):
+    """
+    If you log >100 logs, it should automatically trigger a flush.
+    """
+    sentry_init()
+    envelopes = capture_envelopes()
+
+    for i in range(200):
+        bugtracking.logger.warning("log")
+
+    for _ in range(500):
+        time.sleep(1.0 / 100.0)
+        if len(envelopes) > 0:
+            return
+
+    raise AssertionError("200 logs were never flushed after five seconds")
+
+
+def test_log_user_attributes(sentry_init, capture_items):
+    """User attributes are sent if user_info is True."""
+    sentry_init(data_collection={"user_info": True})
+
+    bugtracking.set_user({"id": "1", "email": "test@example.com", "username": "test"})
+    items = capture_items("log")
+
+    bugtracking.logger.warning("Hello, world!")
+
+    get_client().flush()
+
+    logs = [item.payload for item in items]
+    (log,) = logs
+
+    # Check that all expected user attributes are present.
+    assert log["attributes"].items() >= {
+        (ATTRIBUTE.USER_ID, "1"),
+        (ATTRIBUTE.USER_EMAIL, "test@example.com"),
+        (ATTRIBUTE.USER_NAME, "test"),
+    }
+
+
+def test_log_no_user_attributes_if_no_pii(sentry_init, capture_items):
+    """User attributes are not sent if `user_info` is off."""
+    sentry_init(data_collection={"user_info": False})
+
+    bugtracking.set_user({"id": "1", "email": "test@example.com", "username": "test"})
+    items = capture_items("log")
+
+    bugtracking.logger.warning("Hello, world!")
+
+    get_client().flush()
+
+    logs = [item.payload for item in items]
+    (log,) = logs
+
+    assert ATTRIBUTE.USER_ID not in log["attributes"]
+    assert ATTRIBUTE.USER_EMAIL not in log["attributes"]
+    assert ATTRIBUTE.USER_NAME not in log["attributes"]
+
+
+def test_auto_flush_logs_after_5s(sentry_init, capture_envelopes):
+    """
+    If you log a single log, it should automatically flush after 5 seconds, at most 10 seconds.
+    """
+    sentry_init()
+    envelopes = capture_envelopes()
+
+    bugtracking.logger.warning("log")
+
+    for _ in range(100):
+        time.sleep(1.0 / 10.0)
+        if len(envelopes) > 0:
+            return
+
+    raise AssertionError("1 logs was never flushed after 10 seconds")
+
+
+@pytest.mark.parametrize(
+    "message,expected_body,params",
+    [
+        ("any text with {braces} in it", "any text with {braces} in it", None),
+        (
+            'JSON data: {"key": "value", "number": 42}',
+            'JSON data: {"key": "value", "number": 42}',
+            None,
+        ),
+        ("Multiple {braces} {in} {message}", "Multiple {braces} {in} {message}", None),
+        ("Nested {{braces}}", "Nested {{braces}}", None),
+        ("Empty braces: {}", "Empty braces: {}", None),
+        ("Braces with params: {user}", "Braces with params: alice", {"user": "alice"}),
+        (
+            "Braces with partial params: {user1} {user2}",
+            "Braces with partial params: alice {user2}",
+            {"user1": "alice"},
+        ),
+    ],
+)
+def test_logs_with_literal_braces(
+    sentry_init, capture_items, message, expected_body, params
+):
+    """
+    Test that log messages with literal braces (like JSON) work without crashing.
+    This is a regression test for issue #4975.
+    """
+    sentry_init()
+    items = capture_items("log")
+
+    if params:
+        bugtracking.logger.info(message, **params)
+    else:
+        bugtracking.logger.info(message)
+
+    get_client().flush()
+    logs = [item.payload for item in items]
+
+    assert len(logs) == 1
+    assert logs[0]["body"] == expected_body
+
+    # Verify template is only stored when there are parameters
+    if params:
+        assert logs[0]["attributes"][ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE] == message
+    else:
+        assert ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE not in logs[0]["attributes"]
+
+
+def test_transport_format(sentry_init, capture_envelopes):
+    sentry_init(server_name="test-server", release="1.0.0")
+
+    envelopes = capture_envelopes()
+
+    bugtracking.logger.warning("This is a log...")
+
+    bugtracking.flush()
+
+    assert len(envelopes) == 1
+    assert len(envelopes[0].items) == 1
+    item = envelopes[0].items[0]
+
+    assert item.type == "log"
+    assert item.headers == {
+        "type": "log",
+        "item_count": 1,
+        "content_type": "application/vnd.sentry.items.log+json",
+    }
+    assert item.payload.json == {
+        "version": 2,
+        "items": [
+            {
+                "body": "This is a log...",
+                "level": "warn",
+                "timestamp": mock.ANY,
+                "trace_id": mock.ANY,
+                "attributes": {
+                    ATTRIBUTE.SENTRY_ENVIRONMENT: {
+                        "type": "string",
+                        "value": "production",
+                    },
+                    ATTRIBUTE.SENTRY_RELEASE: {
+                        "type": "string",
+                        "value": "1.0.0",
+                    },
+                    ATTRIBUTE.SENTRY_SDK_NAME: {
+                        "type": "string",
+                        "value": mock.ANY,
+                    },
+                    ATTRIBUTE.SENTRY_SDK_VERSION: {
+                        "type": "string",
+                        "value": VERSION,
+                    },
+                    ATTRIBUTE.SENTRY_SEVERITY_NUMBER: {
+                        "type": "integer",
+                        "value": 13,
+                    },
+                    ATTRIBUTE.PROCESS_RUNTIME_NAME: {
+                        "type": "string",
+                        "value": mock.ANY,
+                    },
+                    ATTRIBUTE.PROCESS_RUNTIME_VERSION: {
+                        "type": "string",
+                        "value": mock.ANY,
+                    },
+                    ATTRIBUTE.SENTRY_SEVERITY_TEXT: {
+                        "type": "string",
+                        "value": "warn",
+                    },
+                    ATTRIBUTE.SERVER_ADDRESS: {
+                        "type": "string",
+                        "value": "test-server",
+                    },
+                },
+            }
+        ],
+    }
+
+
+def test_batcher_drops_logs(sentry_init, monkeypatch):
+    sentry_init(server_name="test-server", release="1.0.0")
+    client = bugtracking.get_client()
+
+    def no_op_flush():
+        pass
+
+    monkeypatch.setattr(client.log_batcher, "_flush", no_op_flush)
+
+    lost_event_calls = []
+
+    def record_lost_event(reason, data_category=None, item=None, *, quantity=1):
+        lost_event_calls.append((reason, data_category, item, quantity))
+
+    monkeypatch.setattr(client.log_batcher, "_record_lost_func", record_lost_event)
+
+    for i in range(1_005):  # 5 logs over the hard limit
+        bugtracking.logger.info("This is a 'info' log...")
+
+    assert len(lost_event_calls) == 5
+
+    for lost_event_call in lost_event_calls:
+        reason, data_category, item, quantity = lost_event_call
+
+        assert reason == "queue_overflow"
+        assert data_category == "log_item"
+        assert quantity == 1
+
+        assert item.type == "log"
+        assert item.headers == {
+            "type": "log",
+            "item_count": 1,
+            "content_type": "application/vnd.sentry.items.log+json",
+        }
+        assert item.payload.json == {
+            "version": 2,
+            "items": [
+                {
+                    "body": "This is a 'info' log...",
+                    "level": "info",
+                    "timestamp": mock.ANY,
+                    "trace_id": mock.ANY,
+                    "attributes": {
+                        ATTRIBUTE.SENTRY_ENVIRONMENT: {
+                            "type": "string",
+                            "value": "production",
+                        },
+                        ATTRIBUTE.SENTRY_RELEASE: {
+                            "type": "string",
+                            "value": "1.0.0",
+                        },
+                        ATTRIBUTE.SENTRY_SDK_NAME: {
+                            "type": "string",
+                            "value": mock.ANY,
+                        },
+                        ATTRIBUTE.SENTRY_SDK_VERSION: {
+                            "type": "string",
+                            "value": VERSION,
+                        },
+                        ATTRIBUTE.SENTRY_SEVERITY_NUMBER: {
+                            "type": "integer",
+                            "value": 9,
+                        },
+                        ATTRIBUTE.PROCESS_RUNTIME_NAME: {
+                            "type": "string",
+                            "value": mock.ANY,
+                        },
+                        ATTRIBUTE.PROCESS_RUNTIME_VERSION: {
+                            "type": "string",
+                            "value": mock.ANY,
+                        },
+                        ATTRIBUTE.SENTRY_SEVERITY_TEXT: {
+                            "type": "string",
+                            "value": "info",
+                        },
+                        ATTRIBUTE.SERVER_ADDRESS: {
+                            "type": "string",
+                            "value": "test-server",
+                        },
+                    },
+                }
+            ],
+        }
+
+
+def test_log_gets_attributes_from_scopes(sentry_init, capture_items):
+    sentry_init()
+
+    items = capture_items("log")
+
+    global_scope = bugtracking.get_global_scope()
+    global_scope.set_attribute("global.attribute", "value")
+
+    with bugtracking.new_scope() as scope:
+        scope.set_attribute("current.attribute", "value")
+        bugtracking.logger.warning("Hello, world!")
+
+    bugtracking.logger.warning("Hello again!")
+
+    get_client().flush()
+
+    logs = [item.payload for item in items]
+    (log1, log2) = logs
+
+    assert log1["attributes"]["global.attribute"] == "value"
+    assert log1["attributes"]["current.attribute"] == "value"
+
+    assert log2["attributes"]["global.attribute"] == "value"
+    assert "current.attribute" not in log2["attributes"]
+
+
+def test_log_attributes_override_scope_attributes(sentry_init, capture_items):
+    sentry_init()
+
+    items = capture_items("log")
+
+    with bugtracking.new_scope() as scope:
+        scope.set_attribute("durable.attribute", "value1")
+        scope.set_attribute("temp.attribute", "value1")
+        bugtracking.logger.warning(
+            "Hello, world!", attributes={"temp.attribute": "value2"}
+        )
+
+    get_client().flush()
+
+    logs = [item.payload for item in items]
+    (log,) = logs
+
+    assert log["attributes"]["durable.attribute"] == "value1"
+    assert log["attributes"]["temp.attribute"] == "value2"
+
+
+def test_log_array_attributes(sentry_init, capture_envelopes):
+    """Test homogeneous list and tuple attributes, and fallback for inhomogeneous collections."""
+
+    sentry_init()
+
+    envelopes = capture_envelopes()
+
+    with bugtracking.new_scope() as scope:
+        scope.set_attribute("string_list", ["value1", "value2"])
+        scope.set_attribute("int_tuple", (3, 2, 1, 4))
+        scope.set_attribute("inhomogeneous_tuple", (3, 2.0, 1, 4))  # type: ignore[arg-type]
+
+        bugtracking.logger.warning(
+            "Hello, world!",
+            attributes={
+                "float_list": [3.0, 3.5, 4.2],
+                "bool_tuple": (False, False, True),
+                "inhomogeneous_list": [3.2, True, None],
+            },
+        )
+
+    get_client().flush()
+
+    assert len(envelopes) == 1
+    assert len(envelopes[0].items) == 1
+    item = envelopes[0].items[0]
+    serialized_attributes = item.payload.json["items"][0]["attributes"]
+
+    assert serialized_attributes["string_list"] == {
+        "value": ["value1", "value2"],
+        "type": "array",
+    }
+    assert serialized_attributes["int_tuple"] == {
+        "value": [3, 2, 1, 4],
+        "type": "array",
+    }
+    assert serialized_attributes["inhomogeneous_tuple"] == {
+        "value": "(3, 2.0, 1, 4)",
+        "type": "string",
+    }
+
+    assert serialized_attributes["float_list"] == {
+        "value": [3.0, 3.5, 4.2],
+        "type": "array",
+    }
+    assert serialized_attributes["bool_tuple"] == {
+        "value": [False, False, True],
+        "type": "array",
+    }
+    assert serialized_attributes["inhomogeneous_list"] == {
+        "value": "[3.2, True, None]",
+        "type": "string",
+    }
+
+
+def test_attributes_preserialized_in_before_send(sentry_init, capture_items):
+    """We don't surface user-held references to objects in attributes."""
+
+    def before_send_log(log, _):
+        assert isinstance(log["attributes"]["instance"], str)
+        assert isinstance(log["attributes"]["dictionary"], str)
+        assert isinstance(log["attributes"]["inhomogeneous_list"], str)
+        assert isinstance(log["attributes"]["inhomogeneous_tuple"], str)
+
+        return log
+
+    sentry_init(before_send_log=before_send_log)
+
+    items = capture_items("log")
+
+    class Cat:
+        pass
+
+    instance = Cat()
+    dictionary = {"color": "tortoiseshell"}
+
+    bugtracking.logger.warning(
+        "Hello world!",
+        attributes={
+            "instance": instance,
+            "dictionary": dictionary,
+            "inhomogeneous_list": [3.2, True, None],
+            "inhomogeneous_tuple": (3, 2.0, 1, 4),
+        },
+    )
+
+    get_client().flush()
+
+    logs = [item.payload for item in items]
+    (log,) = logs
+
+    assert isinstance(log["attributes"]["instance"], str)
+    assert isinstance(log["attributes"]["dictionary"], str)
+    assert isinstance(log["attributes"]["inhomogeneous_list"], str)
+    assert isinstance(log["attributes"]["inhomogeneous_tuple"], str)
+
+
+def test_array_attributes_deep_copied_in_before_send(sentry_init):
+    """We don't surface user-held references to objects in attributes."""
+
+    strings = ["value1", "value2"]
+    ints = (3, 2, 1, 4)
+
+    def before_send_log(log, _):
+        assert log["attributes"]["string_list"] is not strings
+        assert log["attributes"]["int_tuple"] is not ints
+
+        return log
+
+    sentry_init(before_send_log=before_send_log)
+
+    bugtracking.logger.warning(
+        "Hello world!",
+        attributes={
+            "string_list": strings,
+            "int_tuple": ints,
+        },
+    )
+
+    get_client().flush()
+
+
+@pytest.mark.timeout(5)
+def test_reentrant_add_does_not_deadlock(sentry_init, capture_envelopes):
+    """Adding to the batcher from within a flush must not deadlock.
+
+    This covers the scenario where GC emits a ResourceWarning during
+    _to_envelope_item (or _flush_event.wait/set), and the warning is
+    routed through the logging integration back into batcher.add().
+    See https://github.com/getsentry/sentry-python/issues/5681
+    """
+    sentry_init()
+    capture_envelopes()
+
+    client = bugtracking.get_client()
+    batcher = client.log_batcher
+
+    reentrant_add_called = False
+    original_to_envelope_item = batcher._to_envelope_item
+
+    def to_envelope_item_with_reentrant_add(items):
+        nonlocal reentrant_add_called
+        # Simulate a GC warning routing back into add() during flush
+        batcher.add({"fake": "log"})
+        reentrant_add_called = True
+        return original_to_envelope_item(items)
+
+    batcher._to_envelope_item = to_envelope_item_with_reentrant_add
+
+    bugtracking.logger.warning("test log")
+    client.flush()
+
+    assert reentrant_add_called
+    # If the re-entrancy guard didn't work, this test would hang and it'd
+    # eventually be timed out by pytest-timeout
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32"
+    or not hasattr(os, "fork")
+    or not hasattr(os, "register_at_fork"),
+    reason="requires POSIX fork and os.register_at_fork (Python 3.7+)",
+)
+def test_log_batcher_state_reset_in_child_after_fork(sentry_init):
+    """The after-fork hook must reset the batcher's per-process state in the
+    child: _flusher / _flusher_pid / _flusher_claim / _queue / _active /
+    _flush_event / _running. Otherwise the child would believe a flusher
+    thread is running (it isn't: threads don't survive fork) and logs would
+    pile up without ever being sent.
+    """
+    sentry_init()
+    batcher = bugtracking.get_client().log_batcher
+    assert batcher is not None
+
+    batcher._flusher_claim.setdefault(os.getpid(), object())
+    batcher._queue.append(object())
+    batcher._active.flag = True
+    batcher._flush_event.set()
+    batcher._running = False
+
+    pid = os.fork()
+    if pid == 0:
+        flusher_reset = batcher._flusher is None and batcher._flusher_pid is None
+        claim_reset = not batcher._flusher_claim
+        queue_reset = len(batcher._queue) == 0
+        active_reset = not getattr(batcher._active, "flag", False)
+
+        event_reset = not batcher._flush_event.is_set()
+        running_reset = batcher._running is True
+
+        os._exit(
+            0
+            if flusher_reset
+            and claim_reset
+            and queue_reset
+            and active_reset
+            and event_reset
+            and running_reset
+            else 1
+        )
+
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
+@pytest.mark.tests_internal_exceptions
+def test_flush_loop_swallows_flush_exception():
+    """The flush loop must not let one failed flush kill the flusher thread.
+
+    Regression test for #7138: an unhandled exception inside _flush_loop
+    terminated the daemon flusher thread. After that logs silently stopped
+    being delivered and eventually got dropped at the queue cap. The loop must
+    swallow the error and keep running.
+
+    Driven synchronously on a bare batcher: _flush raises once and then stops
+    the loop, so _flush_loop returns cleanly on fixed code and propagates the
+    exception on unfixed code.
+    """
+    from bugtracking._batcher import Batcher
+
+    calls = []
+
+    class ExplodingBatcher(Batcher):
+        def _flush(self):
+            calls.append(1)
+            self._running = False  # exit the loop after this one iteration
+            raise RuntimeError("boom in flush")
+
+    batcher = ExplodingBatcher(
+        capture_func=lambda envelope: None,
+        record_lost_func=lambda *a, **k: None,
+    )
+    batcher._flush_event.set()  # so the loop's wait() returns at once
+    batcher._flush_loop()
+
+    assert calls == [1]

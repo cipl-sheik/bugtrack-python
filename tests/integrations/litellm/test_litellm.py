@@ -1,0 +1,2343 @@
+import asyncio
+import base64
+import json
+import time
+from datetime import datetime
+from unittest import mock
+
+import pytest
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+
+try:
+    from unittest.mock import AsyncMock
+except ImportError:
+
+    class AsyncMock(mock.MagicMock):  # type: ignore[no-redef]
+        async def __call__(self, *args, **kwargs):
+            return super(AsyncMock, self).__call__(*args, **kwargs)
+
+
+try:
+    import litellm
+except ImportError:
+    pytest.skip("litellm not installed", allow_module_level=True)
+
+from concurrent.futures import ThreadPoolExecutor
+
+import litellm.utils as litellm_utils
+from litellm.litellm_core_utils import (
+    litellm_logging,
+    streaming_handler,
+    thread_pool_executor,
+)
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from openai import AsyncOpenAI, OpenAI
+from openai.types import CompletionUsage
+
+from bugtracking._types import BLOB_DATA_SUBSTITUTE
+from bugtracking.consts import OP
+from bugtracking.integrations.litellm import (
+    LiteLLMIntegration,
+    _convert_message_parts,
+    _failure_callback,
+    _input_callback,
+    _success_callback,
+)
+from bugtracking.integrations.stdlib import StdlibIntegration
+from bugtracking.utils import package_version
+
+LITELLM_VERSION = package_version("litellm")
+
+
+def _reset_litellm_executor():
+    thread_pool_executor.executor = ThreadPoolExecutor(max_workers=100)  # type: ignore[misc]
+    litellm_utils.executor = thread_pool_executor.executor
+    streaming_handler.executor = thread_pool_executor.executor  # type: ignore[misc]
+    litellm_logging.executor = thread_pool_executor.executor  # type: ignore[misc]
+
+
+@pytest.fixture()
+def reset_litellm_executor():
+    yield
+    _reset_litellm_executor()
+
+
+@pytest.fixture
+def clear_litellm_cache():
+    """
+    Clear litellm's client cache and reset integration state to ensure test isolation.
+
+    The LiteLLM integration uses setup_once() which only runs once per Python process.
+    This fixture ensures the integration is properly re-initialized for each test.
+    """
+
+    # Stop all existing mocks
+    mock.patch.stopall()
+
+    # Clear client cache
+    if (
+        hasattr(litellm, "in_memory_llm_clients_cache")
+        and litellm.in_memory_llm_clients_cache
+    ):
+        litellm.in_memory_llm_clients_cache.flush_cache()
+
+    yield
+
+    # Clean up after test as well
+    mock.patch.stopall()
+    if (
+        hasattr(litellm, "in_memory_llm_clients_cache")
+        and litellm.in_memory_llm_clients_cache
+    ):
+        litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+# Mock response objects
+class MockMessage:
+    def __init__(self, role="assistant", content="Test response"):
+        self.role = role
+        self.content = content
+        self.tool_calls = None
+
+    def model_dump(self):
+        return {"role": self.role, "content": self.content}
+
+
+class MockChoice:
+    def __init__(self, message=None):
+        self.message = message or MockMessage()
+        self.index = 0
+        self.finish_reason = "stop"
+
+
+class MockUsage:
+    def __init__(self, prompt_tokens=10, completion_tokens=20, total_tokens=30):
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+        self.total_tokens = total_tokens
+
+
+class MockCompletionResponse:
+    def __init__(
+        self,
+        model="openai/gpt-3.5-turbo",
+        choices=None,
+        usage=None,
+    ):
+        self.id = "chatcmpl-test"
+        self.model = model
+        self.choices = choices or [MockChoice()]
+        self.usage = usage or MockUsage()
+        self.object = "chat.completion"
+        self.created = 1234567890
+
+
+def test_nonstreaming_chat_completion(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    messages = [
+        {"role": "user", "content": "Message demonstrating the absence of truncation."},
+        {"role": "user", "content": "Hello!"},
+    ]
+
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        litellm.completion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == OP.GEN_AI_CHAT
+        and x["attributes"].get(ATTRIBUTE.SENTRY_ORIGIN) == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+    assert span["name"] == "chat gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MODEL] == "gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_OPERATION_NAME] == "chat"
+
+    assert json.loads(span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES]) == [
+        {
+            "role": "user",
+            "content": "Message demonstrating the absence of truncation.",
+        },
+        {"role": "user", "content": "Hello!"},
+    ]
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT in span["attributes"]
+
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 20
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 30
+
+
+def test_nonstreaming_chat_completion_no_sensitive_data(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": False,
+                "outputs": False,
+            }
+        },
+    )
+
+    messages = [
+        {"role": "user", "content": "Message demonstrating the absence of truncation."},
+        {"role": "user", "content": "Hello!"},
+    ]
+
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        litellm.completion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == OP.GEN_AI_CHAT
+        and x["attributes"].get(ATTRIBUTE.SENTRY_ORIGIN) == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+    assert span["name"] == "chat gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MODEL] == "gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_OPERATION_NAME] == "chat"
+
+    assert ATTRIBUTE.GEN_AI_REQUEST_MESSAGES not in span["attributes"]
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT not in span["attributes"]
+
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 20
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 30
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_nonstreaming_chat_completion(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    messages = [
+        {"role": "user", "content": "Message demonstrating the absence of truncation."},
+        {"role": "user", "content": "Hello!"},
+    ]
+
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        await litellm.acompletion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == OP.GEN_AI_CHAT
+        and x["attributes"].get(ATTRIBUTE.SENTRY_ORIGIN) == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+    assert span["name"] == "chat gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MODEL] == "gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_OPERATION_NAME] == "chat"
+
+    assert json.loads(span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES]) == [
+        {
+            "role": "user",
+            "content": "Message demonstrating the absence of truncation.",
+        },
+        {"role": "user", "content": "Hello!"},
+    ]
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT in span["attributes"]
+
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 20
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 30
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_nonstreaming_chat_completion_no_sensitive_data(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": False,
+                "outputs": False,
+            }
+        },
+    )
+
+    messages = [
+        {"role": "user", "content": "Message demonstrating the absence of truncation."},
+        {"role": "user", "content": "Hello!"},
+    ]
+
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        await litellm.acompletion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == OP.GEN_AI_CHAT
+        and x["attributes"].get(ATTRIBUTE.SENTRY_ORIGIN) == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+    assert span["name"] == "chat gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MODEL] == "gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-3.5-turbo"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai"
+    assert span["attributes"][ATTRIBUTE.GEN_AI_OPERATION_NAME] == "chat"
+
+    assert ATTRIBUTE.GEN_AI_REQUEST_MESSAGES not in span["attributes"]
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT not in span["attributes"]
+
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 20
+    assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 30
+
+
+def test_streaming_chat_completion(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [
+        {"role": "user", "content": "Message demonstrating the absence of truncation."},
+        {"role": "user", "content": "Hello!"},
+    ]
+
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        server_side_event_chunks(
+            streaming_chat_completions_model_response(
+                usage=CompletionUsage(
+                    prompt_tokens=10,
+                    completion_tokens=20,
+                    total_tokens=30,
+                ),
+                message_contents=("Tes", "t r", "esp", "ons", "e"),
+            ),
+            include_event_type=False,
+        ),
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        response = litellm.completion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+            stream=True,
+        )
+        for _ in response:
+            pass
+
+        streaming_handler.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+    assert span["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_STREAMING] is True
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_streaming_chat_completion(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    async_iterator,
+    server_side_event_chunks,
+    streaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [
+        {"role": "user", "content": "Message demonstrating the absence of truncation."},
+        {"role": "user", "content": "Hello!"},
+    ]
+
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        async_iterator(
+            server_side_event_chunks(
+                streaming_chat_completions_model_response(
+                    usage=CompletionUsage(
+                        prompt_tokens=10,
+                        completion_tokens=20,
+                        total_tokens=30,
+                    ),
+                    message_contents=("Tes", "t r", "esp", "ons", "e"),
+                ),
+                include_event_type=False,
+            ),
+        ),
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        response = await litellm.acompletion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+            stream=True,
+        )
+        async for _ in response:
+            pass
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+    assert span["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_STREAMING] is True
+
+
+def test_embeddings_create(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    openai_embedding_model_response,
+    clear_litellm_cache,
+):
+    """
+    Test that litellm.embedding() calls are properly instrumented.
+
+    This test calls the actual litellm.embedding() function (not just callbacks)
+    to ensure proper integration testing.
+    """
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        openai_embedding_model_response,
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.embeddings._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        response = litellm.embedding(
+            model="openai/text-embedding-ada-002",
+            input="Hello, world!",
+            client=client,
+        )
+        # Allow time for callbacks to complete (they may run in separate threads)
+        time.sleep(0.1)
+
+        # Response is processed by litellm, so just check it exists
+        assert response is not None
+        bugtracking.flush()
+        spans = [item.payload for item in items]
+        spans = list(
+            x
+            for x in spans
+            if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+            and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+        )
+
+        assert len(spans) == 1
+        span = spans[0]
+
+        assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+        assert span["name"] == "embeddings text-embedding-ada-002"
+        assert span["attributes"][ATTRIBUTE.GEN_AI_OPERATION_NAME] == "embeddings"
+        assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 5
+        assert (
+            span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MODEL]
+            == "text-embedding-ada-002"
+        )
+        # Check that embeddings input is captured (it's JSON serialized)
+        embeddings_input = span["attributes"][ATTRIBUTE.GEN_AI_EMBEDDINGS_INPUT]
+        assert json.loads(embeddings_input) == ["Hello, world!"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_embeddings_create(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    openai_embedding_model_response,
+    clear_litellm_cache,
+):
+    """
+    Test that litellm.embedding() calls are properly instrumented.
+
+    This test calls the actual litellm.embedding() function (not just callbacks)
+    to ensure proper integration testing.
+    """
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        openai_embedding_model_response,
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.embeddings._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        response = await litellm.aembedding(
+            model="openai/text-embedding-ada-002",
+            input="Hello, world!",
+            client=client,
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+        # Response is processed by litellm, so just check it exists
+        assert response is not None
+        bugtracking.flush()
+        spans = [item.payload for item in items]
+        spans = list(
+            x
+            for x in spans
+            if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+            and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+        )
+        assert len(spans) == 1
+        span = spans[0]
+
+        assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+        assert span["name"] == "embeddings text-embedding-ada-002"
+        assert span["attributes"][ATTRIBUTE.GEN_AI_OPERATION_NAME] == "embeddings"
+        assert span["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 5
+        assert (
+            span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MODEL]
+            == "text-embedding-ada-002"
+        )
+        # Check that embeddings input is captured (it's JSON serialized)
+        embeddings_input = span["attributes"][ATTRIBUTE.GEN_AI_EMBEDDINGS_INPUT]
+
+        assert json.loads(embeddings_input) == ["Hello, world!"]
+
+
+def test_embeddings_create_with_list_input(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    openai_embedding_model_response,
+    clear_litellm_cache,
+):
+    """Test embedding with list input."""
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        openai_embedding_model_response,
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.embeddings._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        response = litellm.embedding(
+            model="openai/text-embedding-ada-002",
+            input=["First text", "Second text", "Third text"],
+            client=client,
+        )
+        # Allow time for callbacks to complete (they may run in separate threads)
+        time.sleep(0.1)
+
+        # Response is processed by litellm, so just check it exists
+        assert response is not None
+
+        bugtracking.flush()
+        spans = [item.payload for item in items]
+        spans = list(
+            x
+            for x in spans
+            if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+            and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+        )
+        assert len(spans) == 1
+        span = spans[0]
+
+        assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+        assert span["attributes"][ATTRIBUTE.GEN_AI_OPERATION_NAME] == "embeddings"
+        # Check that list of embeddings input is captured (it's JSON serialized)
+        embeddings_input = span["attributes"][ATTRIBUTE.GEN_AI_EMBEDDINGS_INPUT]
+
+        assert json.loads(embeddings_input) == [
+            "First text",
+            "Second text",
+            "Third text",
+        ]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_embeddings_create_with_list_input(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    openai_embedding_model_response,
+    clear_litellm_cache,
+):
+    """Test embedding with list input."""
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        openai_embedding_model_response,
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.embeddings._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        response = await litellm.aembedding(
+            model="openai/text-embedding-ada-002",
+            input=["First text", "Second text", "Third text"],
+            client=client,
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+        # Response is processed by litellm, so just check it exists
+        assert response is not None
+        bugtracking.flush()
+        spans = [item.payload for item in items]
+        spans = list(
+            x
+            for x in spans
+            if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+            and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+        )
+        assert len(spans) == 1
+        span = spans[0]
+
+        assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+        assert span["attributes"][ATTRIBUTE.GEN_AI_OPERATION_NAME] == "embeddings"
+        # Check that list of embeddings input is captured (it's JSON serialized)
+        embeddings_input = span["attributes"][ATTRIBUTE.GEN_AI_EMBEDDINGS_INPUT]
+
+        assert json.loads(embeddings_input) == [
+            "First text",
+            "Second text",
+            "Third text",
+        ]
+
+
+def test_embeddings_no_sensitive_data(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    openai_embedding_model_response,
+    clear_litellm_cache,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": False,
+                "outputs": False,
+            }
+        },
+    )
+
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        openai_embedding_model_response,
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.embeddings._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        response = litellm.embedding(
+            model="openai/text-embedding-ada-002",
+            input="Hello, world!",
+            client=client,
+        )
+        # Allow time for callbacks to complete (they may run in separate threads)
+        time.sleep(0.1)
+
+        # Response is processed by litellm, so just check it exists
+        assert response is not None
+        bugtracking.flush()
+        spans = [item.payload for item in items]
+        spans = list(
+            x
+            for x in spans
+            if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+            and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+        )
+        assert len(spans) == 1
+        span = spans[0]
+
+        assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+        assert ATTRIBUTE.GEN_AI_EMBEDDINGS_INPUT not in span["attributes"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_embeddings_no_sensitive_data(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    openai_embedding_model_response,
+    clear_litellm_cache,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": False,
+                "outputs": False,
+            }
+        },
+    )
+
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        openai_embedding_model_response,
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.embeddings._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        response = await litellm.aembedding(
+            model="openai/text-embedding-ada-002",
+            input="Hello, world!",
+            client=client,
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+        # Response is processed by litellm, so just check it exists
+        assert response is not None
+        bugtracking.flush()
+        spans = [item.payload for item in items]
+        spans = list(
+            x
+            for x in spans
+            if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+            and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+        )
+        assert len(spans) == 1
+        span = spans[0]
+
+        assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_EMBEDDINGS
+        assert ATTRIBUTE.GEN_AI_EMBEDDINGS_INPUT not in span["attributes"]
+
+
+def test_span_origin(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [{"role": "user", "content": "Hello!"}]
+
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        litellm.completion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [
+        item.payload
+        for item in items
+        if item.payload["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    ]
+    assert len(spans) == 1
+
+
+def test_multiple_providers(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+    nonstreaming_anthropic_model_response,
+    nonstreaming_google_genai_model_response,
+):
+    """Test that the integration correctly identifies different providers."""
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [{"role": "user", "content": "Hello!"}]
+
+    openai_client = OpenAI(api_key="test-key")
+    openai_model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        openai_client.completions._client._client,
+        "send",
+        return_value=openai_model_response,
+    ):
+        litellm.completion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=openai_client,
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    _reset_litellm_executor()
+
+    anthropic_client = HTTPHandler()
+    anthropic_model_response = get_model_response(
+        nonstreaming_anthropic_model_response,
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+
+    with mock.patch.object(
+        anthropic_client,
+        "post",
+        return_value=anthropic_model_response,
+    ):
+        litellm.completion(
+            model="anthropic/claude-3-opus-20240229",
+            messages=messages,
+            client=anthropic_client,
+            api_key="test-key",
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    _reset_litellm_executor()
+
+    gemini_client = HTTPHandler()
+    gemini_model_response = get_model_response(
+        nonstreaming_google_genai_model_response,
+        serialize_pydantic=True,
+    )
+
+    with mock.patch.object(
+        gemini_client,
+        "post",
+        return_value=gemini_model_response,
+    ):
+        litellm.completion(
+            model="gemini/gemini-pro",
+            messages=messages,
+            client=gemini_client,
+            api_key="test-key",
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    for span in spans:
+        # The provider should be detected by litellm.get_llm_provider
+        assert ATTRIBUTE.GEN_AI_PROVIDER_NAME in span["attributes"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_multiple_providers(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+    nonstreaming_anthropic_model_response,
+    nonstreaming_google_genai_model_response,
+):
+    """Test that the integration correctly identifies different providers."""
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [{"role": "user", "content": "Hello!"}]
+
+    openai_client = AsyncOpenAI(api_key="test-key")
+    openai_model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        openai_client.completions._client._client,
+        "send",
+        return_value=openai_model_response,
+    ):
+        await litellm.acompletion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=openai_client,
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    _reset_litellm_executor()
+
+    anthropic_client = AsyncHTTPHandler()
+    anthropic_model_response = get_model_response(
+        nonstreaming_anthropic_model_response,
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "True"},
+    )
+
+    with mock.patch.object(
+        anthropic_client,
+        "post",
+        return_value=anthropic_model_response,
+    ):
+        await litellm.acompletion(
+            model="anthropic/claude-3-opus-20240229",
+            messages=messages,
+            client=anthropic_client,
+            api_key="test-key",
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    _reset_litellm_executor()
+
+    gemini_client = AsyncHTTPHandler()
+    gemini_model_response = get_model_response(
+        nonstreaming_google_genai_model_response,
+        serialize_pydantic=True,
+    )
+
+    with mock.patch.object(
+        gemini_client,
+        "post",
+        return_value=gemini_model_response,
+    ):
+        await litellm.acompletion(
+            model="gemini/gemini-pro",
+            messages=messages,
+            client=gemini_client,
+            api_key="test-key",
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    for span in spans:
+        # The provider should be detected by litellm.get_llm_provider
+        assert ATTRIBUTE.GEN_AI_PROVIDER_NAME in span["attributes"]
+
+
+def test_additional_parameters(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    """Test that additional parameters are captured."""
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [{"role": "user", "content": "Hello!"}]
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        litellm.completion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+            temperature=0.7,
+            max_tokens=100,
+            top_p=0.9,
+            frequency_penalty=0.5,
+            presence_penalty=0.5,
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_TEMPERATURE] == 0.7
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MAX_TOKENS] == 100
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_TOP_P] == 0.9
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_FREQUENCY_PENALTY] == 0.5
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_PRESENCE_PENALTY] == 0.5
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_additional_parameters(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    """Test that additional parameters are captured."""
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [{"role": "user", "content": "Hello!"}]
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        await litellm.acompletion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+            temperature=0.7,
+            max_tokens=100,
+            top_p=0.9,
+            frequency_penalty=0.5,
+            presence_penalty=0.5,
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_TEMPERATURE] == 0.7
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MAX_TOKENS] == 100
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_TOP_P] == 0.9
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_FREQUENCY_PENALTY] == 0.5
+    assert span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_PRESENCE_PENALTY] == 0.5
+
+
+def test_no_integration(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    """Test that when integration is not enabled, callbacks don't break."""
+    sentry_init(
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [{"role": "user", "content": "Hello!"}]
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        litellm.completion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_no_integration(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    """Test that when integration is not enabled, callbacks don't break."""
+    sentry_init(
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [{"role": "user", "content": "Hello!"}]
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        await litellm.acompletion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 0
+
+
+def test_response_without_usage(
+    sentry_init,
+    capture_items,
+):
+    """Test handling of responses without usage information."""
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    messages = [{"role": "user", "content": "Hello!"}]
+
+    # Create a mock response without usage
+    mock_response = type(
+        "obj",
+        (object,),
+        {
+            "model": "gpt-3.5-turbo",
+            "choices": [MockChoice()],
+        },
+    )()
+    items = capture_items("span")
+
+    kwargs = {
+        "model": "gpt-3.5-turbo",
+        "messages": messages,
+    }
+
+    _input_callback(kwargs)
+    _success_callback(
+        kwargs,
+        mock_response,
+        datetime.now(),
+        datetime.now(),
+    )
+
+    bugtracking.flush()
+    (span,) = (item.payload for item in items)
+
+    # Span should still be created even without usage info
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+    assert span["name"] == "chat gpt-3.5-turbo"
+
+
+def test_integration_setup(sentry_init):
+    """Test that the integration sets up the callbacks correctly."""
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    # Check that callbacks are registered
+    assert _input_callback in (litellm.input_callback or [])
+    assert _success_callback in (litellm.success_callback or [])
+    assert _failure_callback in (litellm.failure_callback or [])
+
+
+IMAGE_DATA = b"fake_image_data_12345"
+IMAGE_B64 = base64.b64encode(IMAGE_DATA).decode("utf-8")
+IMAGE_DATA_URI = f"data:image/png;base64,{IMAGE_B64}"
+
+
+def test_binary_content_encoding_image_url(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Look at this image:"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": IMAGE_DATA_URI, "detail": "high"},
+                },
+            ],
+        }
+    ]
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        litellm.completion(
+            model="gpt-4-vision-preview",
+            messages=messages,
+            client=client,
+            custom_llm_provider="openai",
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+    messages_data = json.loads(span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES])
+
+    blob_item = next(
+        (
+            item
+            for msg in messages_data
+            if "content" in msg
+            for item in msg["content"]
+            if item.get("type") == "blob"
+        ),
+        None,
+    )
+    assert blob_item is not None
+    assert blob_item["modality"] == "image"
+    assert blob_item["mime_type"] == "image/png"
+    assert (
+        IMAGE_B64 in blob_item["content"]
+        or blob_item["content"] == BLOB_DATA_SUBSTITUTE
+    )
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_binary_content_encoding_image_url(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Look at this image:"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": IMAGE_DATA_URI, "detail": "high"},
+                },
+            ],
+        }
+    ]
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        await litellm.acompletion(
+            model="gpt-4-vision-preview",
+            messages=messages,
+            client=client,
+            custom_llm_provider="openai",
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+    messages_data = json.loads(span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES])
+
+    blob_item = next(
+        (
+            item
+            for msg in messages_data
+            if "content" in msg
+            for item in msg["content"]
+            if item.get("type") == "blob"
+        ),
+        None,
+    )
+    assert blob_item is not None
+    assert blob_item["modality"] == "image"
+    assert blob_item["mime_type"] == "image/png"
+    assert (
+        IMAGE_B64 in blob_item["content"]
+        or blob_item["content"] == BLOB_DATA_SUBSTITUTE
+    )
+
+
+def test_binary_content_encoding_mixed_content(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Here is an image:"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": IMAGE_DATA_URI},
+                },
+                {"type": "text", "text": "What do you see?"},
+            ],
+        }
+    ]
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        litellm.completion(
+            model="gpt-4-vision-preview",
+            messages=messages,
+            client=client,
+            custom_llm_provider="openai",
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+    messages_data = json.loads(span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES])
+
+    content_items = [
+        item for msg in messages_data if "content" in msg for item in msg["content"]
+    ]
+    assert any(item.get("type") == "text" for item in content_items)
+    assert any(item.get("type") == "blob" for item in content_items)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_binary_content_encoding_mixed_content(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Here is an image:"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": IMAGE_DATA_URI},
+                },
+                {"type": "text", "text": "What do you see?"},
+            ],
+        }
+    ]
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        await litellm.acompletion(
+            model="gpt-4-vision-preview",
+            messages=messages,
+            client=client,
+            custom_llm_provider="openai",
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+    messages_data = json.loads(span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES])
+
+    content_items = [
+        item for msg in messages_data if "content" in msg for item in msg["content"]
+    ]
+    assert any(item.get("type") == "text" for item in content_items)
+    assert any(item.get("type") == "blob" for item in content_items)
+
+
+def test_binary_content_encoding_uri_type(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.com/image.jpg"},
+                }
+            ],
+        }
+    ]
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        litellm.completion(
+            model="gpt-4-vision-preview",
+            messages=messages,
+            client=client,
+            custom_llm_provider="openai",
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+    messages_data = json.loads(span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES])
+
+    uri_item = next(
+        (
+            item
+            for msg in messages_data
+            if "content" in msg
+            for item in msg["content"]
+            if item.get("type") == "uri"
+        ),
+        None,
+    )
+    assert uri_item is not None
+    assert uri_item["uri"] == "https://example.com/image.jpg"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_async_binary_content_encoding_uri_type(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.com/image.jpg"},
+                }
+            ],
+        }
+    ]
+    client = AsyncOpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        await litellm.acompletion(
+            model="gpt-4-vision-preview",
+            messages=messages,
+            client=client,
+            custom_llm_provider="openai",
+        )
+
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.sleep(0.5)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == OP.GEN_AI_CHAT
+        and x["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.litellm"
+    )
+    assert len(chat_spans) == 1
+    span = chat_spans[0]
+    messages_data = json.loads(span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES])
+
+    uri_item = next(
+        (
+            item
+            for msg in messages_data
+            if "content" in msg
+            for item in msg["content"]
+            if item.get("type") == "uri"
+        ),
+        None,
+    )
+    assert uri_item is not None
+    assert uri_item["uri"] == "https://example.com/image.jpg"
+
+
+def test_convert_message_parts_direct():
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": IMAGE_DATA_URI},
+                },
+            ],
+        }
+    ]
+    converted = _convert_message_parts(messages)
+    blob_item = next(
+        item for item in converted[0]["content"] if item.get("type") == "blob"
+    )
+    assert blob_item["modality"] == "image"
+    assert blob_item["mime_type"] == "image/png"
+    assert IMAGE_B64 in blob_item["content"]
+
+
+def test_convert_message_parts_does_not_mutate_original():
+    """Ensure _convert_message_parts does not mutate the original messages."""
+    original_url = IMAGE_DATA_URI
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": original_url},
+                },
+            ],
+        }
+    ]
+    _convert_message_parts(messages)
+    # Original should be unchanged
+    assert messages[0]["content"][0]["type"] == "image_url"
+    assert messages[0]["content"][0]["image_url"]["url"] == original_url
+
+
+def test_convert_message_parts_data_url_without_base64():
+    """Data URLs without ;base64, marker are still inline data and should be blobs."""
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png,rawdata"},
+                },
+            ],
+        }
+    ]
+    converted = _convert_message_parts(messages)
+    blob_item = converted[0]["content"][0]
+    # Data URIs (with or without base64 encoding) contain inline data and should be blobs
+    assert blob_item["type"] == "blob"
+    assert blob_item["modality"] == "image"
+    assert blob_item["mime_type"] == "image/png"
+    assert blob_item["content"] == "rawdata"
+
+
+def test_convert_message_parts_image_url_none():
+    """image_url being None should not crash."""
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": None,
+                },
+            ],
+        }
+    ]
+    converted = _convert_message_parts(messages)
+    # Should return item unchanged
+    assert converted[0]["content"][0]["type"] == "image_url"
+
+
+def test_convert_message_parts_image_url_missing_url():
+    """image_url missing the url key should not crash."""
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"detail": "high"},
+                },
+            ],
+        }
+    ]
+    converted = _convert_message_parts(messages)
+    # Should return item unchanged
+    assert converted[0]["content"][0]["type"] == "image_url"
+
+
+@pytest.mark.parametrize(
+    "data_collection, expected_present, expected_absent",
+    [
+        pytest.param(
+            {"gen_ai": {"inputs": True, "outputs": False}},
+            [ATTRIBUTE.GEN_AI_REQUEST_MESSAGES],
+            [ATTRIBUTE.GEN_AI_RESPONSE_TEXT],
+            id="gen-ai-inputs-enabled-outputs-disabled",
+        ),
+        pytest.param(
+            {"gen_ai": {"inputs": False, "outputs": True}},
+            [ATTRIBUTE.GEN_AI_RESPONSE_TEXT],
+            [ATTRIBUTE.GEN_AI_REQUEST_MESSAGES],
+            id="gen-ai-outputs-enabled-inputs-disabled",
+        ),
+    ],
+)
+def test_chat_completion_data_collection(
+    reset_litellm_executor,
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+    data_collection,
+    expected_present,
+    expected_absent,
+):
+    sentry_init_kwargs = dict(
+        integrations=[LiteLLMIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    if data_collection is not None:
+        sentry_init_kwargs["data_collection"] = data_collection
+
+    sentry_init(**sentry_init_kwargs)
+
+    messages = [{"role": "user", "content": "Hello!"}]
+
+    client = OpenAI(api_key="test-key")
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chatcmpl-test",
+            response_model="gpt-3.5-turbo",
+            message_content="Test response",
+            created=1234567890,
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={"X-Stainless-Raw-Response": "true"},
+    )
+
+    items = capture_items("span")
+
+    with mock.patch.object(
+        client.completions._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        litellm.completion(
+            model="openai/gpt-3.5-turbo",
+            messages=messages,
+            client=client,
+        )
+
+        litellm_utils.executor.shutdown(wait=True)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    (span,) = [
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == OP.GEN_AI_CHAT
+        and x["attributes"].get(ATTRIBUTE.SENTRY_ORIGIN) == "auto.ai.litellm"
+    ]
+    span_data = span["attributes"]
+
+    for key in expected_present:
+        assert key in span_data, f"{key} should have been collected"
+
+    if ATTRIBUTE.GEN_AI_REQUEST_MESSAGES in expected_present:
+        assert json.loads(span_data[ATTRIBUTE.GEN_AI_REQUEST_MESSAGES]) == messages
+
+    if ATTRIBUTE.GEN_AI_RESPONSE_TEXT in expected_present:
+        response_text = json.loads(span_data[ATTRIBUTE.GEN_AI_RESPONSE_TEXT])
+        assert response_text["role"] == "assistant"
+        assert response_text["content"] == "Test response"
+
+    for key in expected_absent:
+        assert key not in span_data, f"{key} should not have been collected"
+
+    assert span_data[ATTRIBUTE.GEN_AI_OPERATION_NAME] == "chat"
+    assert span_data[ATTRIBUTE.GEN_AI_REQUEST_MODEL] == "gpt-3.5-turbo"
+    assert span_data[ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-3.5-turbo"
+    assert span_data[ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 30

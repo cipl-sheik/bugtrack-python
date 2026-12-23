@@ -1,0 +1,3559 @@
+import json
+from typing import Any, Iterator, List, Optional
+from unittest import mock
+from unittest.mock import Mock, patch
+
+import pytest
+from sentry_conventions.attributes import ATTRIBUTE
+
+try:
+    # Langchain >= 0.2
+    from langchain_openai import ChatOpenAI, OpenAI
+except ImportError:
+    # Langchain < 0.2
+    from langchain_community.chat_models import ChatOpenAI
+    from langchain_community.llms import OpenAI
+
+from langchain_core.callbacks import BaseCallbackManager, CallbackManagerForLLMRun
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessageChunk, BaseMessage
+from langchain_core.outputs import ChatGenerationChunk, ChatResult, LLMResult
+from langchain_core.runnables import RunnableConfig
+
+try:
+    import google
+    from langchain_google_genai import ChatGoogleGenerativeAI
+except ImportError:
+    ChatGoogleGenerativeAI = None
+    google = None  # type: ignore[assignment]
+
+import bugtracking
+from bugtracking.integrations.langchain import (
+    LangchainIntegration,
+    SentryLangchainCallback,
+    _transform_langchain_content_block,
+    _transform_langchain_message_content,
+)
+from bugtracking.integrations.stdlib import StdlibIntegration
+from bugtracking.utils import package_version
+
+try:
+    # langchain v1+
+    from langchain.agents import create_agent
+    from langchain.tools import tool
+    from langchain_classic.agents import (  # type: ignore[import-not-found]
+        AgentExecutor,
+        create_openai_tools_agent,
+    )
+except ImportError:
+    # langchain <v1
+    from langchain.agents import AgentExecutor, create_openai_tools_agent, tool
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from openai.types.chat.chat_completion_chunk import (
+    ChatCompletionChunk,
+    Choice,
+    ChoiceDelta,
+    ChoiceDeltaToolCall,
+    ChoiceDeltaToolCallFunction,
+)
+from openai.types.completion import Completion
+from openai.types.completion_choice import CompletionChoice
+from openai.types.completion_usage import (
+    CompletionUsage,
+)
+from openai.types.responses import (
+    ResponseUsage,
+)
+from openai.types.responses.response_usage import (
+    InputTokensDetails,
+    OutputTokensDetails,
+)
+
+LANGCHAIN_VERSION = package_version("langchain")
+assert LANGCHAIN_VERSION is not None
+LANGCHAIN_OPENAI_VERSION = package_version("langchain-openai")
+
+
+@pytest.fixture
+def streaming_chat_completions_model_responses():
+    def inner():
+        yield [
+            ChatCompletionChunk(
+                id="chatcmpl-turn-1",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[
+                    Choice(
+                        index=0,
+                        delta=ChoiceDelta(role="assistant"),
+                        finish_reason=None,
+                    ),
+                ],
+            ),
+            ChatCompletionChunk(
+                id="chatcmpl-turn-1",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[
+                    Choice(
+                        index=0,
+                        delta=ChoiceDelta(
+                            tool_calls=[
+                                ChoiceDeltaToolCall(
+                                    index=0,
+                                    id="call_BbeyNhCKa6kYLYzrD40NGm3b",
+                                    type="function",
+                                    function=ChoiceDeltaToolCallFunction(
+                                        name="get_word_length",
+                                        arguments="",
+                                    ),
+                                ),
+                            ],
+                        ),
+                        finish_reason=None,
+                    ),
+                ],
+            ),
+            ChatCompletionChunk(
+                id="chatcmpl-turn-1",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[
+                    Choice(
+                        index=0,
+                        delta=ChoiceDelta(
+                            tool_calls=[
+                                ChoiceDeltaToolCall(
+                                    index=0,
+                                    function=ChoiceDeltaToolCallFunction(
+                                        arguments='{"word": "eudca"}',
+                                    ),
+                                ),
+                            ],
+                        ),
+                        finish_reason=None,
+                    ),
+                ],
+            ),
+            ChatCompletionChunk(
+                id="chatcmpl-turn-1",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[
+                    Choice(
+                        index=0,
+                        delta=ChoiceDelta(content="5"),
+                        finish_reason=None,
+                    ),
+                ],
+            ),
+            ChatCompletionChunk(
+                id="chatcmpl-turn-1",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[
+                    Choice(
+                        index=0,
+                        delta=ChoiceDelta(),
+                        finish_reason="function_call",
+                    ),
+                ],
+            ),
+            ChatCompletionChunk(
+                id="chatcmpl-turn-1",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[],
+                usage=CompletionUsage(
+                    prompt_tokens=142,
+                    completion_tokens=50,
+                    total_tokens=192,
+                ),
+            ),
+        ]
+
+        yield [
+            ChatCompletionChunk(
+                id="chatcmpl-turn-2",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[
+                    Choice(
+                        index=0,
+                        delta=ChoiceDelta(role="assistant"),
+                        finish_reason=None,
+                    ),
+                ],
+            ),
+            ChatCompletionChunk(
+                id="chatcmpl-turn-2",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[
+                    Choice(
+                        index=0,
+                        delta=ChoiceDelta(content="The word eudca has 5 letters."),
+                        finish_reason=None,
+                    ),
+                ],
+            ),
+            ChatCompletionChunk(
+                id="chatcmpl-turn-2",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[
+                    Choice(
+                        index=0,
+                        delta=ChoiceDelta(),
+                        finish_reason="stop",
+                    ),
+                ],
+            ),
+            ChatCompletionChunk(
+                id="chatcmpl-turn-2",
+                object="chat.completion.chunk",
+                created=10000000,
+                model="gpt-3.5-turbo",
+                choices=[],
+                usage=CompletionUsage(
+                    prompt_tokens=89,
+                    completion_tokens=28,
+                    total_tokens=117,
+                ),
+            ),
+        ]
+
+    return inner
+
+
+@pytest.fixture
+def nonstreaming_multi_candidate_google_genai_model_response():
+    return google.genai.types.GenerateContentResponse(
+        response_id="resp_123",
+        candidates=[
+            google.genai.types.Candidate(
+                content=google.genai.types.Content(
+                    role="model",
+                    parts=[
+                        google.genai.types.Part(
+                            text="Hello, how can I help you?",
+                        )
+                    ],
+                ),
+                finish_reason="STOP",
+            ),
+            google.genai.types.Candidate(
+                content=google.genai.types.Content(
+                    role="model",
+                    parts=[
+                        google.genai.types.Part(
+                            text="Hello, how are you?",
+                        )
+                    ],
+                ),
+                finish_reason="STOP",
+            ),
+        ],
+        model_version="gemini/gemini-pro",
+        usage_metadata=google.genai.types.GenerateContentResponseUsageMetadata(
+            cached_content_token_count=4,
+            prompt_token_count=10,
+            candidates_token_count=20,
+            thoughts_token_count=5,
+            total_token_count=30,
+        ),
+    )
+
+
+@tool
+def get_word_length(word: str) -> int:
+    """Returns the length of a word."""
+    return len(word)
+
+
+def test_langchain_text_completion(
+    sentry_init,
+    capture_items,
+    get_model_response,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    model_response = get_model_response(
+        Completion(
+            id="completion-id",
+            object="text_completion",
+            created=10000000,
+            model="gpt-3.5-turbo",
+            choices=[
+                CompletionChoice(
+                    index=0,
+                    finish_reason="stop",
+                    text="The capital of France is Paris.",
+                )
+            ],
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=15,
+                total_tokens=25,
+            ),
+        ),
+        serialize_pydantic=True,
+    )
+
+    model = OpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0.7,
+        max_tokens=100,
+        openai_api_key="badkey",
+    )
+    items = capture_items("span")
+
+    with patch.object(
+        model.client._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        input_text = "What is the capital of France?"
+        model.invoke(input_text, config={"run_name": "my-snazzy-pipeline"})
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    llm_spans = [
+        span
+        for span in spans
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.text_completion"
+    ]
+    assert len(llm_spans) > 0
+
+    llm_span = llm_spans[0]
+    assert llm_span["name"] == "text_completion gpt-3.5-turbo"
+    assert llm_span["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai"
+    assert llm_span["attributes"][ATTRIBUTE.GEN_AI_FUNCTION_ID] == "my-snazzy-pipeline"
+    assert llm_span["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MODEL] == "gpt-3.5-turbo"
+    assert (
+        llm_span["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TEXT]
+        == "The capital of France is Paris."
+    )
+    assert llm_span["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 25
+    assert llm_span["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert llm_span["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 15
+
+
+def test_langchain_chat_with_run_name(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    request_headers = {}
+    # Changed in https://github.com/langchain-ai/langchain/pull/32655
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 32):
+        request_headers["X-Stainless-Raw-Response"] = "True"
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chat-id",
+            response_model="response-model-id",
+            message_content="the model response",
+            created=10000000,
+            usage=CompletionUsage(
+                prompt_tokens=20,
+                completion_tokens=10,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers=request_headers,
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        llm.invoke(
+            "How many letters in the word eudca",
+            config={"run_name": "my-snazzy-pipeline"},
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x for x in spans if x["attributes"][ATTRIBUTE.SENTRY_OP] == "gen_ai.chat"
+    )
+    assert len(chat_spans) == 1
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_FUNCTION_ID]
+        == "my-snazzy-pipeline"
+    )
+
+
+@pytest.mark.skipif(
+    ChatGoogleGenerativeAI is None,
+    reason="Requires langchain-google-genai.",
+)
+def test_langchain_multi_choice_response(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_multi_candidate_google_genai_model_response,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    model_response = get_model_response(
+        nonstreaming_multi_candidate_google_genai_model_response,
+        serialize_pydantic=True,
+    )
+
+    llm = ChatGoogleGenerativeAI(
+        model="gemini/gemini-pro",
+        temperature=0,
+        google_api_key="badkey",
+    )
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._api_client._httpx_client,
+        "send",
+        return_value=model_response,
+    ):
+        llm.invoke(
+            "How many letters in the word eudca",
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x for x in spans if x["attributes"][ATTRIBUTE.SENTRY_OP] == "gen_ai.chat"
+    )
+    assert len(chat_spans) == 1
+
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 25
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 30
+
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] == 4
+    )
+
+
+def test_langchain_tool_call_with_run_name(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+    items = capture_items("span")
+
+    get_word_length.invoke(
+        {"word": "eudca"},
+        config={"run_name": "my-snazzy-pipeline"},
+    )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    tool_spans = list(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == "gen_ai.execute_tool"
+    )
+    assert len(tool_spans) == 1
+    assert (
+        tool_spans[0]["attributes"][ATTRIBUTE.GEN_AI_FUNCTION_ID]
+        == "my-snazzy-pipeline"
+    )
+
+
+@pytest.mark.skipif(
+    LANGCHAIN_VERSION < (1,),
+    reason="LangChain 1.0+ required (ONE AGENT refactor)",
+)
+@pytest.mark.parametrize(
+    "system_instructions_content,expected_system_instructions",
+    [
+        (
+            "You are very powerful assistant, but don't know current events",
+            [
+                {
+                    "type": "text",
+                    "content": "You are very powerful assistant, but don't know current events",
+                },
+            ],
+        ),
+        (
+            [
+                {"type": "text", "text": "You are a helpful assistant."},
+                {"type": "text", "text": "Be concise and clear."},
+            ],
+            [
+                {
+                    "type": "text",
+                    "content": "You are a helpful assistant.",
+                },
+                {
+                    "type": "text",
+                    "content": "Be concise and clear.",
+                },
+            ],
+        ),
+    ],
+)
+def test_langchain_create_agent(
+    sentry_init,
+    capture_items,
+    system_instructions_content,
+    expected_system_instructions,
+    get_model_response,
+    nonstreaming_responses_model_response,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    model_response = get_model_response(
+        nonstreaming_responses_model_response(
+            message_contents=("Hello, how can I help you?",),
+            usage=ResponseUsage(
+                input_tokens=10,
+                input_tokens_details=InputTokensDetails(
+                    cached_tokens=4,
+                    cache_write_tokens=6,
+                ),
+                output_tokens=20,
+                output_tokens_details=OutputTokensDetails(
+                    reasoning_tokens=5,
+                ),
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={
+            "X-Stainless-Raw-Response": "True",
+        },
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+        use_responses_api=True,
+    )
+    agent = create_agent(
+        model=llm,
+        tools=[get_word_length],
+        system_prompt=SystemMessage(content=system_instructions_content),
+        name="word_length_agent",
+    )
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        agent.invoke(
+            {
+                "messages": [
+                    HumanMessage(
+                        content="Message demonstrating the absence of truncation."
+                    ),
+                    HumanMessage(content="How many letters in the word eudca"),
+                ],
+            },
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x for x in spans if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    )
+    assert len(chat_spans) == 1
+    assert chat_spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai-chat"
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_AGENT_NAME] == "word_length_agent"
+    )
+
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 20
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 30
+
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] == 4
+    )
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS]
+        == 6
+    )
+
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 5
+    )
+
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 13):
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-4"
+
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TEXT]
+        == "Hello, how can I help you?"
+    )
+
+    assert json.loads(
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES]
+    ) == [
+        {
+            "role": "user",
+            "content": "Message demonstrating the absence of truncation.",
+        },
+        {
+            "role": "user",
+            "content": "How many letters in the word eudca",
+        },
+    ]
+
+    assert expected_system_instructions == json.loads(
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS]
+    )
+
+
+@pytest.mark.skipif(
+    LANGCHAIN_VERSION < (1,),
+    reason="LangChain 1.0+ required (ONE AGENT refactor)",
+)
+def test_langchain_create_agent_no_sensitive_data(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_responses_model_response,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": False,
+                "outputs": False,
+            }
+        },
+    )
+
+    model_response = get_model_response(
+        nonstreaming_responses_model_response(
+            message_contents=("Hello, how can I help you?",),
+            usage=ResponseUsage(
+                input_tokens=10,
+                input_tokens_details=InputTokensDetails(
+                    cached_tokens=4,
+                    cache_write_tokens=6,
+                ),
+                output_tokens=20,
+                output_tokens_details=OutputTokensDetails(
+                    reasoning_tokens=5,
+                ),
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers={
+            "X-Stainless-Raw-Response": "True",
+        },
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+        use_responses_api=True,
+    )
+    agent = create_agent(
+        model=llm,
+        tools=[get_word_length],
+        name="word_length_agent",
+    )
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        agent.invoke(
+            {
+                "messages": [
+                    HumanMessage(
+                        content="Message demonstrating the absence of truncation."
+                    ),
+                    HumanMessage(content="How many letters in the word eudca"),
+                ],
+            },
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x for x in spans if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    )
+    assert len(chat_spans) == 1
+    assert chat_spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai-chat"
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_AGENT_NAME] == "word_length_agent"
+    )
+
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 10
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 20
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 30
+
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] == 4
+    )
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS]
+        == 6
+    )
+
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] == 5
+    )
+
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 13):
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-4"
+
+    assert ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS not in chat_spans[0].get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_REQUEST_MESSAGES not in chat_spans[0].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT not in chat_spans[0].get("attributes", {})
+
+
+@pytest.mark.skipif(
+    LANGCHAIN_VERSION < (1,),
+    reason="LangChain 1.0+ required (ONE AGENT refactor)",
+)
+def test_tool_execution_span(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_responses_tool_call_model_responses,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    responses = nonstreaming_responses_tool_call_model_responses(
+        tool_name="get_word_length",
+        arguments='{"word": "eudca"}',
+        response_model="gpt-4-0613",
+        response_text="The word eudca has 5 letters.",
+        response_ids=iter(["resp_1", "resp_2"]),
+        usages=iter(
+            [
+                ResponseUsage(
+                    input_tokens=142,
+                    input_tokens_details=InputTokensDetails(
+                        cached_tokens=69,
+                        cache_write_tokens=31,
+                    ),
+                    output_tokens=50,
+                    output_tokens_details=OutputTokensDetails(
+                        reasoning_tokens=10,
+                    ),
+                    total_tokens=192,
+                ),
+                ResponseUsage(
+                    input_tokens=89,
+                    input_tokens_details=InputTokensDetails(
+                        cached_tokens=69,
+                        cache_write_tokens=10,
+                    ),
+                    output_tokens=28,
+                    output_tokens_details=OutputTokensDetails(
+                        reasoning_tokens=11,
+                    ),
+                    total_tokens=117,
+                ),
+            ]
+        ),
+    )
+    tool_response = get_model_response(
+        next(responses),
+        serialize_pydantic=True,
+        request_headers={
+            "X-Stainless-Raw-Response": "True",
+        },
+    )
+    final_response = get_model_response(
+        next(responses),
+        serialize_pydantic=True,
+        request_headers={
+            "X-Stainless-Raw-Response": "True",
+        },
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-4",
+        temperature=0,
+        openai_api_key="badkey",
+        use_responses_api=True,
+    )
+    agent = create_agent(
+        model=llm,
+        tools=[get_word_length],
+        name="word_length_agent",
+    )
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        agent.invoke(
+            {
+                "messages": [
+                    HumanMessage(content="How many letters in the word eudca"),
+                ],
+            },
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x for x in spans if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    )
+    assert len(chat_spans) == 2
+
+    tool_exec_spans = list(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.execute_tool"
+    )
+    assert len(tool_exec_spans) == 1
+    tool_exec_span = tool_exec_spans[0]
+
+    assert chat_spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert chat_spans[1]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert tool_exec_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_AGENT_NAME] == "word_length_agent"
+    )
+    assert (
+        chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_AGENT_NAME] == "word_length_agent"
+    )
+    assert (
+        tool_exec_span["attributes"][ATTRIBUTE.GEN_AI_AGENT_NAME] == "word_length_agent"
+    )
+
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 142
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 50
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 192
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS]
+        == 69
+    )
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS]
+        == 31
+    )
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS]
+        == 10
+    )
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai-chat"
+
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 89
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 28
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 117
+    assert (
+        chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS]
+        == 69
+    )
+    assert (
+        chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS]
+        == 10
+    )
+    assert (
+        chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS]
+        == 11
+    )
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai-chat"
+
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 13):
+        assert (
+            chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-4-0613"
+        )
+        assert (
+            chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-4-0613"
+        )
+
+    assert "word" in tool_exec_span["attributes"][ATTRIBUTE.GEN_AI_TOOL_CALL_ARGUMENTS]
+
+    assert "5" in chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TEXT]
+
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS in chat_spans[0].get("attributes", {})
+    tool_calls_data = chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS]
+    assert isinstance(tool_calls_data, str)
+    assert "get_word_length" in tool_calls_data
+
+    for chat_span in chat_spans:
+        tools_data = chat_span["attributes"][ATTRIBUTE.GEN_AI_TOOL_DEFINITIONS]
+        assert "get_word_length" in tools_data
+
+
+@pytest.mark.skipif(
+    LANGCHAIN_VERSION < (1,),
+    reason="LangChain 1.0+ required (ONE AGENT refactor)",
+)
+def test_tool_execution_span_no_sensitive_data(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_responses_tool_call_model_responses,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": False,
+                "outputs": False,
+            }
+        },
+    )
+
+    responses = nonstreaming_responses_tool_call_model_responses(
+        tool_name="get_word_length",
+        arguments='{"word": "eudca"}',
+        response_model="gpt-4-0613",
+        response_text="The word eudca has 5 letters.",
+        response_ids=iter(["resp_1", "resp_2"]),
+        usages=iter(
+            [
+                ResponseUsage(
+                    input_tokens=142,
+                    input_tokens_details=InputTokensDetails(
+                        cached_tokens=69,
+                        cache_write_tokens=31,
+                    ),
+                    output_tokens=50,
+                    output_tokens_details=OutputTokensDetails(
+                        reasoning_tokens=10,
+                    ),
+                    total_tokens=192,
+                ),
+                ResponseUsage(
+                    input_tokens=89,
+                    input_tokens_details=InputTokensDetails(
+                        cached_tokens=69,
+                        cache_write_tokens=10,
+                    ),
+                    output_tokens=28,
+                    output_tokens_details=OutputTokensDetails(
+                        reasoning_tokens=11,
+                    ),
+                    total_tokens=117,
+                ),
+            ]
+        ),
+    )
+    tool_response = get_model_response(
+        next(responses),
+        serialize_pydantic=True,
+        request_headers={
+            "X-Stainless-Raw-Response": "True",
+        },
+    )
+    final_response = get_model_response(
+        next(responses),
+        serialize_pydantic=True,
+        request_headers={
+            "X-Stainless-Raw-Response": "True",
+        },
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-4",
+        temperature=0,
+        openai_api_key="badkey",
+        use_responses_api=True,
+    )
+    agent = create_agent(
+        model=llm,
+        tools=[get_word_length],
+        name="word_length_agent",
+    )
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        agent.invoke(
+            {
+                "messages": [
+                    HumanMessage(content="How many letters in the word eudca"),
+                ],
+            },
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    chat_spans = list(
+        x for x in spans if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    )
+    assert len(chat_spans) == 2
+
+    tool_exec_spans = list(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.execute_tool"
+    )
+    assert len(tool_exec_spans) == 1
+    tool_exec_span = tool_exec_spans[0]
+
+    assert chat_spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert chat_spans[1]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert tool_exec_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_AGENT_NAME] == "word_length_agent"
+    )
+    assert (
+        chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_AGENT_NAME] == "word_length_agent"
+    )
+    assert (
+        tool_exec_span["attributes"][ATTRIBUTE.GEN_AI_AGENT_NAME] == "word_length_agent"
+    )
+
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 142
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 50
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 192
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS]
+        == 69
+    )
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS]
+        == 31
+    )
+    assert (
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS]
+        == 10
+    )
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai-chat"
+
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 89
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 28
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 117
+    assert (
+        chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS]
+        == 69
+    )
+    assert (
+        chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS]
+        == 10
+    )
+    assert (
+        chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS]
+        == 11
+    )
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai-chat"
+
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 13):
+        assert (
+            chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-4-0613"
+        )
+        assert (
+            chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL] == "gpt-4-0613"
+        )
+
+    assert ATTRIBUTE.GEN_AI_REQUEST_MESSAGES not in chat_spans[0].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT not in chat_spans[0].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_REQUEST_MESSAGES not in chat_spans[1].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT not in chat_spans[1].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_TOOL_CALL_ARGUMENTS not in tool_exec_span.get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_TOOL_CALL_RESULT not in tool_exec_span.get("attributes", {})
+
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS not in chat_spans[0].get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS not in chat_spans[1].get(
+        "attributes", {}
+    )
+
+
+@pytest.mark.parametrize(
+    "system_instructions_content,expected_system_instructions",
+    [
+        (
+            "You are very powerful assistant, but don't know current events",
+            [
+                {
+                    "type": "text",
+                    "content": "You are very powerful assistant, but don't know current events",
+                }
+            ],
+        ),
+        (
+            ["You are a helpful assistant.", "Be concise and clear."],
+            [
+                {
+                    "type": "text",
+                    "content": "You are a helpful assistant.",
+                },
+                {
+                    "type": "text",
+                    "content": "Be concise and clear.",
+                },
+            ],
+        ),
+        (
+            [
+                {"type": "text", "text": "You are a helpful assistant."},
+                {"type": "text", "text": "Be concise and clear."},
+            ],
+            [
+                {
+                    "type": "text",
+                    "content": "You are a helpful assistant.",
+                },
+                {
+                    "type": "text",
+                    "content": "Be concise and clear.",
+                },
+            ],
+        ),
+    ],
+)
+def test_langchain_openai_tools_agent(
+    sentry_init,
+    capture_items,
+    system_instructions_content,
+    expected_system_instructions,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_responses,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                system_instructions_content,
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    model_responses = streaming_chat_completions_model_responses()
+
+    tool_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    final_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt)
+
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        list(
+            agent_executor.stream(
+                {
+                    "input": [
+                        "Message demonstrating the absence of truncation.",
+                        "How many letters in the word eudca",
+                    ]
+                }
+            )
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    invoke_agent_span = next(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.invoke_agent"
+    )
+    chat_spans = list(
+        x for x in spans if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    )
+    tool_exec_span = next(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.execute_tool"
+    )
+
+    assert len(chat_spans) == 2
+
+    assert (
+        invoke_agent_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    )
+    assert chat_spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert chat_spans[1]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert tool_exec_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+
+    # We can't guarantee anything about the "shape" of the langchain execution graph
+    assert (
+        len(
+            list(
+                x
+                for x in spans
+                if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+            )
+        )
+        > 0
+    )
+
+    # Token usage is only available in newer versions of langchain (v0.2+)
+    # where usage_metadata is supported on AIMessageChunk
+    if ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS in chat_spans[0]["attributes"]:
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 142
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 50
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 192
+
+    if ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS in chat_spans[1]["attributes"]:
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 89
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 28
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 117
+
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 13):
+        assert (
+            chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL]
+            == "gpt-3.5-turbo"
+        )
+        assert (
+            chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL]
+            == "gpt-3.5-turbo"
+        )
+
+    assert "5" in chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TEXT]
+    assert "word" in tool_exec_span["attributes"][ATTRIBUTE.GEN_AI_TOOL_CALL_ARGUMENTS]
+    assert 5 == int(tool_exec_span["attributes"][ATTRIBUTE.GEN_AI_TOOL_CALL_RESULT])
+
+    assert json.loads(
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES]
+    ) == [
+        {
+            "role": "user",
+            "content": "['Message demonstrating the absence of truncation.', 'How many letters in the word eudca']",
+        }
+    ]
+
+    assert expected_system_instructions == json.loads(
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS]
+    )
+
+    assert "5" in chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TEXT]
+
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS in chat_spans[0].get("attributes", {})
+    tool_calls_data = chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS]
+
+    assert isinstance(tool_calls_data, (list, str))  # Could be serialized
+    if isinstance(tool_calls_data, str):
+        assert "get_word_length" in tool_calls_data
+    elif isinstance(tool_calls_data, list) and len(tool_calls_data) > 0:
+        # Check if tool calls contain expected function name
+        tool_call_str = str(tool_calls_data)
+        assert "get_word_length" in tool_call_str
+
+    # Verify finish_reasons is always an array of strings
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_FINISH_REASONS] == [
+        "function_call"
+    ]
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_FINISH_REASONS] == [
+        "stop"
+    ]
+
+    for chat_span in chat_spans:
+        tools_data = chat_span["attributes"][ATTRIBUTE.GEN_AI_TOOL_DEFINITIONS]
+        assert tools_data is not None
+        assert "get_word_length" in tools_data
+
+
+def test_langchain_openai_tools_agent_no_sensitive_data(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_responses,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": False,
+                "outputs": False,
+            }
+        },
+    )
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are very powerful assistant, but don't know current events",
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    model_responses = streaming_chat_completions_model_responses()
+
+    tool_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    final_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt)
+
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        list(
+            agent_executor.invoke(
+                {"input": "How many letters in the word eudca"},
+                {"run_name": "my-snazzy-pipeline"},
+            )
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    invoke_agent_span = next(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.invoke_agent"
+    )
+    chat_spans = list(
+        x for x in spans if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    )
+    tool_exec_span = next(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.execute_tool"
+    )
+
+    assert len(chat_spans) == 2
+
+    assert (
+        invoke_agent_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    )
+    assert chat_spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert chat_spans[1]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert tool_exec_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+
+    assert (
+        invoke_agent_span["attributes"][ATTRIBUTE.GEN_AI_FUNCTION_ID]
+        == "my-snazzy-pipeline"
+    )
+
+    # We can't guarantee anything about the "shape" of the langchain execution graph
+    assert (
+        len(
+            list(
+                x
+                for x in spans
+                if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+            )
+        )
+        > 0
+    )
+
+    # Token usage is only available in newer versions of langchain (v0.2+)
+    # where usage_metadata is supported on AIMessageChunk
+    if ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS in chat_spans[0]["attributes"]:
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 142
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 50
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 192
+
+    if ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS in chat_spans[1]["attributes"]:
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 89
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 28
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 117
+
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 13):
+        assert (
+            chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL]
+            == "gpt-3.5-turbo"
+        )
+        assert (
+            chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL]
+            == "gpt-3.5-turbo"
+        )
+
+    assert ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS not in chat_spans[0].get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_REQUEST_MESSAGES not in chat_spans[0].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT not in chat_spans[0].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS not in chat_spans[1].get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_REQUEST_MESSAGES not in chat_spans[1].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT not in chat_spans[1].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_TOOL_CALL_ARGUMENTS not in tool_exec_span.get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_TOOL_CALL_RESULT not in tool_exec_span.get("attributes", {})
+
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS not in chat_spans[0].get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS not in chat_spans[1].get(
+        "attributes", {}
+    )
+
+    # Verify finish_reasons is always an array of strings
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_FINISH_REASONS] == [
+        "function_call"
+    ]
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_FINISH_REASONS] == [
+        "stop"
+    ]
+
+
+def test_langchain_openai_tools_agent_with_config(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_responses,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are very powerful assistant, but don't know current events",
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    model_responses = streaming_chat_completions_model_responses()
+
+    tool_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    final_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt).with_config(
+        {"run_name": "my-snazzy-pipeline"}
+    )
+
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        list(
+            agent_executor.invoke(
+                {"input": "How many letters in the word eudca"},
+            )
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    invoke_agent_span = next(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.invoke_agent"
+    )
+    assert (
+        invoke_agent_span["attributes"][ATTRIBUTE.GEN_AI_FUNCTION_ID]
+        == "my-snazzy-pipeline"
+    )
+
+
+def test_langchain_openai_tools_agent_stream_no_sensitive_data(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_responses,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": False,
+                "outputs": False,
+            }
+        },
+    )
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are very powerful assistant, but don't know current events",
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    model_responses = streaming_chat_completions_model_responses()
+
+    tool_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    final_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt)
+
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        list(
+            agent_executor.stream(
+                {"input": "How many letters in the word eudca"},
+                {"run_name": "my-snazzy-pipeline"},
+            )
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    invoke_agent_span = next(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.invoke_agent"
+    )
+    chat_spans = list(
+        x for x in spans if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    )
+    tool_exec_span = next(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.execute_tool"
+    )
+
+    assert len(chat_spans) == 2
+
+    assert (
+        invoke_agent_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    )
+    assert chat_spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert chat_spans[1]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert tool_exec_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+
+    assert (
+        invoke_agent_span["attributes"][ATTRIBUTE.GEN_AI_FUNCTION_ID]
+        == "my-snazzy-pipeline"
+    )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    # We can't guarantee anything about the "shape" of the langchain execution graph
+    assert (
+        len(
+            list(
+                x
+                for x in spans
+                if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+            )
+        )
+        > 0
+    )
+
+    # Token usage is only available in newer versions of langchain (v0.2+)
+    # where usage_metadata is supported on AIMessageChunk
+    if ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS in chat_spans[0]["attributes"]:
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 142
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 50
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 192
+
+    if ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS in chat_spans[1]["attributes"]:
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 89
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 28
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 117
+
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 13):
+        assert (
+            chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL]
+            == "gpt-3.5-turbo"
+        )
+        assert (
+            chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL]
+            == "gpt-3.5-turbo"
+        )
+
+    assert ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS not in chat_spans[0].get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_REQUEST_MESSAGES not in chat_spans[0].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT not in chat_spans[0].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS not in chat_spans[1].get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_REQUEST_MESSAGES not in chat_spans[1].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TEXT not in chat_spans[1].get("attributes", {})
+    assert ATTRIBUTE.GEN_AI_TOOL_CALL_ARGUMENTS not in tool_exec_span.get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_TOOL_CALL_RESULT not in tool_exec_span.get("attributes", {})
+
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS not in chat_spans[0].get(
+        "attributes", {}
+    )
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS not in chat_spans[1].get(
+        "attributes", {}
+    )
+
+    # Verify finish_reasons is always an array of strings
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_FINISH_REASONS] == [
+        "function_call"
+    ]
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_FINISH_REASONS] == [
+        "stop"
+    ]
+
+
+@pytest.mark.parametrize(
+    "system_instructions_content,expected_system_instructions",
+    [
+        (
+            "You are very powerful assistant, but don't know current events",
+            [
+                {
+                    "type": "text",
+                    "content": "You are very powerful assistant, but don't know current events",
+                }
+            ],
+        ),
+        (
+            ["You are a helpful assistant.", "Be concise and clear."],
+            [
+                {
+                    "type": "text",
+                    "content": "You are a helpful assistant.",
+                },
+                {
+                    "type": "text",
+                    "content": "Be concise and clear.",
+                },
+            ],
+        ),
+        (
+            [
+                {"type": "text", "text": "You are a helpful assistant."},
+                {"type": "text", "text": "Be concise and clear."},
+            ],
+            [
+                {
+                    "type": "text",
+                    "content": "You are a helpful assistant.",
+                },
+                {
+                    "type": "text",
+                    "content": "Be concise and clear.",
+                },
+            ],
+        ),
+    ],
+    ids=["string", "list", "blocks"],
+)
+def test_langchain_openai_tools_agent_stream(
+    sentry_init,
+    capture_items,
+    system_instructions_content,
+    expected_system_instructions,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_responses,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                system_instructions_content,
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    model_responses = streaming_chat_completions_model_responses()
+
+    tool_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    final_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt)
+
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        list(
+            agent_executor.stream(
+                {
+                    "input": [
+                        "Message demonstrating the absence of truncation.",
+                        "How many letters in the word eudca",
+                    ]
+                },
+                {"run_name": "my-snazzy-pipeline"},
+            )
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    invoke_agent_span = next(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.invoke_agent"
+    )
+    chat_spans = list(
+        x for x in spans if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    )
+    tool_exec_span = next(
+        x
+        for x in spans
+        if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.execute_tool"
+    )
+
+    assert len(chat_spans) == 2
+
+    assert (
+        invoke_agent_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    )
+    assert chat_spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert chat_spans[1]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+    assert tool_exec_span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.ai.langchain"
+
+    assert (
+        invoke_agent_span["attributes"][ATTRIBUTE.GEN_AI_FUNCTION_ID]
+        == "my-snazzy-pipeline"
+    )
+
+    # We can't guarantee anything about the "shape" of the langchain execution graph
+    assert (
+        len(
+            list(
+                x
+                for x in spans
+                if x["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+            )
+        )
+        > 0
+    )
+
+    # Token usage is only available in newer versions of langchain (v0.2+)
+    # where usage_metadata is supported on AIMessageChunk
+    if ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS in chat_spans[0]["attributes"]:
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 142
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 50
+        assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 192
+
+    if ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS in chat_spans[1]["attributes"]:
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_INPUT_TOKENS] == 89
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_OUTPUT_TOKENS] == 28
+        assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 117
+
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 13):
+        assert (
+            chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL]
+            == "gpt-3.5-turbo"
+        )
+        assert (
+            chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_MODEL]
+            == "gpt-3.5-turbo"
+        )
+
+    assert "5" in chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TEXT]
+    assert "word" in tool_exec_span["attributes"][ATTRIBUTE.GEN_AI_TOOL_CALL_ARGUMENTS]
+    assert 5 == int(tool_exec_span["attributes"][ATTRIBUTE.GEN_AI_TOOL_CALL_RESULT])
+
+    assert json.loads(
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_REQUEST_MESSAGES]
+    ) == [
+        {
+            "role": "user",
+            "content": "['Message demonstrating the absence of truncation.', 'How many letters in the word eudca']",
+        }
+    ]
+
+    assert expected_system_instructions == json.loads(
+        chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS]
+    )
+
+    assert "5" in chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TEXT]
+
+    assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS in chat_spans[0].get("attributes", {})
+    tool_calls_data = chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS]
+
+    assert isinstance(tool_calls_data, (list, str))  # Could be serialized
+    if isinstance(tool_calls_data, str):
+        assert "get_word_length" in tool_calls_data
+    elif isinstance(tool_calls_data, list) and len(tool_calls_data) > 0:
+        # Check if tool calls contain expected function name
+        tool_call_str = str(tool_calls_data)
+        assert "get_word_length" in tool_call_str
+
+    # Verify finish_reasons is always an array of strings
+    assert chat_spans[0]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_FINISH_REASONS] == [
+        "function_call"
+    ]
+    assert chat_spans[1]["attributes"][ATTRIBUTE.GEN_AI_RESPONSE_FINISH_REASONS] == [
+        "stop"
+    ]
+
+    for chat_span in chat_spans:
+        tools_data = chat_span["attributes"][ATTRIBUTE.GEN_AI_TOOL_DEFINITIONS]
+        assert tools_data is not None
+        assert "get_word_length" in tools_data
+
+
+def test_langchain_openai_tools_agent_stream_with_config(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_responses,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are very powerful assistant, but don't know current events",
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    model_responses = streaming_chat_completions_model_responses()
+
+    tool_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    final_response = get_model_response(
+        server_side_event_chunks(
+            next(model_responses),
+            include_event_type=False,
+        )
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt).with_config(
+        {"run_name": "my-snazzy-pipeline"}
+    )
+
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+    items = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        list(
+            agent_executor.stream(
+                {"input": "How many letters in the word eudca"},
+            )
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    invoke_agent_span = next(
+        x
+        for x in spans
+        if x["attributes"][ATTRIBUTE.SENTRY_OP] == "gen_ai.invoke_agent"
+    )
+    assert (
+        invoke_agent_span["attributes"][ATTRIBUTE.GEN_AI_FUNCTION_ID]
+        == "my-snazzy-pipeline"
+    )
+
+
+def test_langchain_error(
+    sentry_init,
+    capture_items,
+):
+    class MockOpenAI(ChatOpenAI):
+        def _stream(
+            self,
+            messages: List[BaseMessage],
+            stop: Optional[List[str]] = None,
+            run_manager: Optional[CallbackManagerForLLMRun] = None,
+            **kwargs: Any,
+        ) -> Iterator[ChatGenerationChunk]:
+            stream_result_mock = Mock(side_effect=ValueError("API rate limit error"))
+
+            for x in stream_result_mock():
+                yield x
+
+        @property
+        def _llm_type(self) -> str:
+            return "acme-llm"
+
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+        data_collection={
+            "gen_ai": {
+                "inputs": True,
+                "outputs": True,
+            }
+        },
+    )
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are very powerful assistant, but don't know current events",
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+    llm = MockOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt)
+
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+    items = capture_items("event")
+
+    with pytest.raises(ValueError, match="API rate limit error"):
+        list(agent_executor.stream({"input": "How many letters in the word eudca"}))
+
+    (error,) = (item.payload for item in items)
+    assert error["level"] == "error"
+    assert error["exception"]["values"][0]["mechanism"]["type"] == "langchain"
+    assert not error["exception"]["values"][0]["mechanism"]["handled"]
+
+
+def test_span_status_error(
+    sentry_init,
+    capture_items,
+):
+    class MockOpenAI(ChatOpenAI):
+        def _stream(
+            self,
+            messages: List[BaseMessage],
+            stop: Optional[List[str]] = None,
+            run_manager: Optional[CallbackManagerForLLMRun] = None,
+            **kwargs: Any,
+        ) -> Iterator[ChatGenerationChunk]:
+            stream_result_mock = Mock(side_effect=ValueError("API rate limit error"))
+
+            for x in stream_result_mock():
+                yield x
+
+        @property
+        def _llm_type(self) -> str:
+            return "acme-llm"
+
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("event", "span")
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are very powerful assistant, but don't know current events",
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+    llm = MockOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt)
+
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+
+    with pytest.raises(ValueError, match="API rate limit error"):
+        list(agent_executor.stream({"input": "How many letters in the word eudca"}))
+
+    (error,) = (item.payload for item in items if item.type == "event")
+    assert error["level"] == "error"
+    assert error["exception"]["values"][0]["mechanism"]["type"] == "langchain"
+    assert not error["exception"]["values"][0]["mechanism"]["handled"]
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+    assert spans[0]["status"] == "error"
+
+
+@tool
+def failing_tool(word: str) -> int:
+    """Raises instead of returning a length."""
+    raise ValueError("Tool execution failed")
+
+
+@pytest.mark.skipif(
+    LANGCHAIN_VERSION < (1,),
+    reason="LangChain 1.0+ required (ONE AGENT refactor)",
+)
+def test_langchain_tool_error(
+    sentry_init,
+    capture_events,
+    get_model_response,
+    nonstreaming_responses_tool_call_model_responses,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    responses = nonstreaming_responses_tool_call_model_responses(
+        tool_name="failing_tool",
+        arguments='{"word": "eudca"}',
+        response_model="gpt-4-0613",
+        response_text="",
+        response_ids=iter(["resp_1"]),
+        usages=iter(
+            [
+                ResponseUsage(
+                    input_tokens=0,
+                    input_tokens_details=InputTokensDetails(
+                        cached_tokens=0,
+                        cache_write_tokens=0,
+                    ),
+                    output_tokens=0,
+                    output_tokens_details=OutputTokensDetails(
+                        reasoning_tokens=0,
+                    ),
+                    total_tokens=0,
+                ),
+            ]
+        ),
+    )
+    tool_response = get_model_response(
+        next(responses),
+        serialize_pydantic=True,
+        request_headers={
+            "X-Stainless-Raw-Response": "True",
+        },
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-4",
+        temperature=0,
+        openai_api_key="badkey",
+        use_responses_api=True,
+    )
+    agent = create_agent(model=llm, tools=[failing_tool], name="failing_agent")
+
+    events = capture_events()
+
+    with patch.object(
+        llm.client._client._client, "send", side_effect=[tool_response]
+    ), pytest.raises(ValueError, match="Tool execution failed"):
+        agent.invoke({"messages": [HumanMessage(content="hi")]})
+
+    error_events = [event for event in events if event.get("level") == "error"]
+    assert len(error_events) == 1
+    assert error_events[0]["exception"]["values"][0]["type"] == "ValueError"
+    assert error_events[0]["exception"]["values"][0]["mechanism"]["type"] == "langchain"
+    assert not error_events[0]["exception"]["values"][0]["mechanism"]["handled"]
+
+
+def test_manual_callback_no_duplication(sentry_init):
+    """
+    Test that when a user manually provides a SentryLangchainCallback,
+    the integration doesn't create a duplicate callback.
+    """
+
+    # Track callback instances
+    tracked_callback_instances = set()
+
+    class CallbackTrackingModel(BaseChatModel):
+        """Mock model that tracks callback instances for testing."""
+
+        def _generate(
+            self,
+            messages,
+            stop=None,
+            run_manager=None,
+            **kwargs,
+        ):
+            # Track all SentryLangchainCallback instances
+            if run_manager:
+                for handler in run_manager.handlers:
+                    if isinstance(handler, SentryLangchainCallback):
+                        tracked_callback_instances.add(id(handler))
+
+                for handler in run_manager.inheritable_handlers:
+                    if isinstance(handler, SentryLangchainCallback):
+                        tracked_callback_instances.add(id(handler))
+
+            return ChatResult(
+                generations=[
+                    ChatGenerationChunk(message=AIMessageChunk(content="Hello!"))
+                ],
+                llm_output={},
+            )
+
+        @property
+        def _llm_type(self):
+            return "test_model"
+
+        @property
+        def _identifying_params(self):
+            return {}
+
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+    )
+
+    # Create a manual SentryLangchainCallback
+    manual_callback = SentryLangchainCallback()
+
+    # Create RunnableConfig with the manual callback
+    config = RunnableConfig(callbacks=[manual_callback])
+
+    # Invoke the model with the config
+    llm = CallbackTrackingModel()
+    llm.invoke("Hello", config)
+
+    # Verify that only ONE SentryLangchainCallback instance was used
+    assert len(tracked_callback_instances) == 1, (
+        f"Expected exactly 1 SentryLangchainCallback instance, "
+        f"but found {len(tracked_callback_instances)}. "
+        f"This indicates callback duplication occurred."
+    )
+
+    # Verify the callback ID matches our manual callback
+    assert id(manual_callback) in tracked_callback_instances
+
+
+def test_span_map_is_instance_variable():
+    """Test that each SentryLangchainCallback instance has its own span_map."""
+    # Create two separate callback instances
+    callback1 = SentryLangchainCallback()
+    callback2 = SentryLangchainCallback()
+
+    # Verify they have different span_map instances
+    assert callback1.span_map is not callback2.span_map, (
+        "span_map should be an instance variable, not shared between instances"
+    )
+
+
+def test_langchain_callback_manager(sentry_init):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    local_manager = BaseCallbackManager(handlers=[])
+
+    with mock.patch("bugtracking.integrations.langchain.manager") as mock_manager_module:
+        mock_configure = mock_manager_module._configure
+
+        # Explicitly re-run setup_once, so that mock_manager_module._configure gets patched
+        LangchainIntegration.setup_once()
+
+        callback_manager_cls = Mock()
+
+        mock_manager_module._configure(
+            callback_manager_cls, local_callbacks=local_manager
+        )
+
+        assert mock_configure.call_count == 1
+
+        call_args = mock_configure.call_args
+        assert call_args.args[0] is callback_manager_cls
+
+        passed_manager = call_args.args[2]
+        assert passed_manager is not local_manager
+        assert local_manager.handlers == []
+
+        [handler] = passed_manager.handlers
+        assert isinstance(handler, SentryLangchainCallback)
+
+
+def test_langchain_callback_manager_with_sentry_callback(sentry_init):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    sentry_callback = SentryLangchainCallback()
+    local_manager = BaseCallbackManager(handlers=[sentry_callback])
+
+    with mock.patch("bugtracking.integrations.langchain.manager") as mock_manager_module:
+        mock_configure = mock_manager_module._configure
+
+        # Explicitly re-run setup_once, so that mock_manager_module._configure gets patched
+        LangchainIntegration.setup_once()
+
+        callback_manager_cls = Mock()
+
+        mock_manager_module._configure(
+            callback_manager_cls, local_callbacks=local_manager
+        )
+
+        assert mock_configure.call_count == 1
+
+        call_args = mock_configure.call_args
+        assert call_args.args[0] is callback_manager_cls
+
+        passed_manager = call_args.args[2]
+        assert passed_manager is local_manager
+
+        [handler] = passed_manager.handlers
+        assert handler is sentry_callback
+
+
+def test_langchain_callback_list(sentry_init):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    local_callbacks = []
+
+    with mock.patch("bugtracking.integrations.langchain.manager") as mock_manager_module:
+        mock_configure = mock_manager_module._configure
+
+        # Explicitly re-run setup_once, so that mock_manager_module._configure gets patched
+        LangchainIntegration.setup_once()
+
+        callback_manager_cls = Mock()
+
+        mock_manager_module._configure(
+            callback_manager_cls, local_callbacks=local_callbacks
+        )
+
+        assert mock_configure.call_count == 1
+
+        call_args = mock_configure.call_args
+        assert call_args.args[0] is callback_manager_cls
+
+        passed_callbacks = call_args.args[2]
+        assert passed_callbacks is not local_callbacks
+        assert local_callbacks == []
+
+        [handler] = passed_callbacks
+        assert isinstance(handler, SentryLangchainCallback)
+
+
+def test_langchain_callback_list_existing_callback(sentry_init):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    sentry_callback = SentryLangchainCallback()
+    local_callbacks = [sentry_callback]
+
+    with mock.patch("bugtracking.integrations.langchain.manager") as mock_manager_module:
+        mock_configure = mock_manager_module._configure
+
+        # Explicitly re-run setup_once, so that mock_manager_module._configure gets patched
+        LangchainIntegration.setup_once()
+
+        callback_manager_cls = Mock()
+
+        mock_manager_module._configure(
+            callback_manager_cls, local_callbacks=local_callbacks
+        )
+
+        assert mock_configure.call_count == 1
+
+        call_args = mock_configure.call_args
+        assert call_args.args[0] is callback_manager_cls
+
+        passed_callbacks = call_args.args[2]
+        assert passed_callbacks is local_callbacks
+
+        [handler] = passed_callbacks
+        assert handler is sentry_callback
+
+
+def test_langchain_message_role_normalization_units():
+    """Test the message role normalization functions directly."""
+    from bugtracking.ai.utils import normalize_message_role, normalize_message_roles
+
+    # Test individual role normalization
+    assert normalize_message_role("ai") == "assistant"
+    assert normalize_message_role("human") == "user"
+    assert normalize_message_role("tool_call") == "tool"
+    assert normalize_message_role("system") == "system"
+    assert normalize_message_role("user") == "user"
+    assert normalize_message_role("assistant") == "assistant"
+    assert normalize_message_role("tool") == "tool"
+
+    # Test unknown role (should remain unchanged)
+    assert normalize_message_role("unknown_role") == "unknown_role"
+
+    # Test message list normalization
+    test_messages = [
+        {"role": "human", "content": "Hello"},
+        {"role": "ai", "content": "Hi there!"},
+        {"role": "tool_call", "content": "function_call"},
+        {"role": "system", "content": "You are helpful"},
+        {"content": "Message without role"},
+        "string message",
+    ]
+
+    normalized = normalize_message_roles(test_messages)
+
+    # Verify the original messages are not modified
+    assert test_messages[0]["role"] == "human"  # Original unchanged
+    assert test_messages[1]["role"] == "ai"  # Original unchanged
+
+    # Verify the normalized messages have correct roles
+    assert normalized[0]["role"] == "user"  # human -> user
+    assert normalized[1]["role"] == "assistant"  # ai -> assistant
+    assert normalized[2]["role"] == "tool"  # tool_call -> tool
+    assert normalized[3]["role"] == "system"  # system unchanged
+    assert "role" not in normalized[4]  # Message without role unchanged
+    assert normalized[5] == "string message"  # String message unchanged
+
+
+# Tests for multimodal content transformation functions
+
+
+class TestTransformLangchainContentBlock:
+    """Tests for _transform_langchain_content_block function."""
+
+    def test_transform_image_base64(self):
+        """Test transformation of base64-encoded image content."""
+        content_block = {
+            "type": "image",
+            "base64": "/9j/4AAQSkZJRgABAQAAAQABAAD...",
+            "mime_type": "image/jpeg",
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/jpeg",
+            "content": "/9j/4AAQSkZJRgABAQAAAQABAAD...",
+        }
+
+    def test_transform_image_url(self):
+        """Test transformation of URL-referenced image content."""
+        content_block = {
+            "type": "image",
+            "url": "https://example.com/image.jpg",
+            "mime_type": "image/jpeg",
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "uri",
+            "modality": "image",
+            "mime_type": "image/jpeg",
+            "uri": "https://example.com/image.jpg",
+        }
+
+    def test_transform_image_file_id(self):
+        """Test transformation of file_id-referenced image content."""
+        content_block = {
+            "type": "image",
+            "file_id": "file-abc123",
+            "mime_type": "image/png",
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "file",
+            "modality": "image",
+            "mime_type": "image/png",
+            "file_id": "file-abc123",
+        }
+
+    def test_transform_image_url_legacy_with_data_uri(self):
+        """Test transformation of legacy image_url format with data: URI (base64)."""
+        content_block = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD"},
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/jpeg",
+            "content": "/9j/4AAQSkZJRgABAQAAAQABAAD",
+        }
+
+    def test_transform_image_url_legacy_with_http_url(self):
+        """Test transformation of legacy image_url format with HTTP URL."""
+        content_block = {
+            "type": "image_url",
+            "image_url": {"url": "https://example.com/image.png"},
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "uri",
+            "modality": "image",
+            "mime_type": "",
+            "uri": "https://example.com/image.png",
+        }
+
+    def test_transform_image_url_legacy_string_url(self):
+        """Test transformation of legacy image_url format with string URL."""
+        content_block = {
+            "type": "image_url",
+            "image_url": "https://example.com/image.gif",
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "uri",
+            "modality": "image",
+            "mime_type": "",
+            "uri": "https://example.com/image.gif",
+        }
+
+    def test_transform_image_url_legacy_data_uri_png(self):
+        """Test transformation of legacy image_url format with PNG data URI."""
+        content_block = {
+            "type": "image_url",
+            "image_url": {
+                "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            },
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/png",
+            "content": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        }
+
+    def test_transform_missing_mime_type(self):
+        """Test transformation when mime_type is not provided."""
+        content_block = {
+            "type": "image",
+            "base64": "/9j/4AAQSkZJRgABAQAAAQABAAD...",
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "",
+            "content": "/9j/4AAQSkZJRgABAQAAAQABAAD...",
+        }
+
+    def test_transform_anthropic_source_base64(self):
+        """Test transformation of Anthropic-style image with base64 source."""
+        content_block = {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAE...",
+            },
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/png",
+            "content": "iVBORw0KGgoAAAANSUhEUgAAAAE...",
+        }
+
+    def test_transform_anthropic_source_url(self):
+        """Test transformation of Anthropic-style image with URL source."""
+        content_block = {
+            "type": "image",
+            "source": {
+                "type": "url",
+                "media_type": "image/jpeg",
+                "url": "https://example.com/image.jpg",
+            },
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "uri",
+            "modality": "image",
+            "mime_type": "image/jpeg",
+            "uri": "https://example.com/image.jpg",
+        }
+
+    def test_transform_anthropic_source_without_media_type(self):
+        """Test transformation of Anthropic-style image without media_type uses empty mime_type."""
+        content_block = {
+            "type": "image",
+            "mime_type": "image/webp",  # Top-level mime_type is ignored by standard Anthropic format
+            "source": {
+                "type": "base64",
+                "data": "UklGRh4AAABXRUJQVlA4IBIAAAAwAQCdASoBAAEAAQAcJYgCdAEO",
+            },
+        }
+        result = _transform_langchain_content_block(content_block)
+        # Note: The shared transform_content_part uses media_type from source, not top-level mime_type
+        assert result == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "",
+            "content": "UklGRh4AAABXRUJQVlA4IBIAAAAwAQCdASoBAAEAAQAcJYgCdAEO",
+        }
+
+    def test_transform_google_inline_data(self):
+        """Test transformation of Google-style inline_data format."""
+        content_block = {
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": "/9j/4AAQSkZJRgABAQAAAQABAAD...",
+            }
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/jpeg",
+            "content": "/9j/4AAQSkZJRgABAQAAAQABAAD...",
+        }
+
+    def test_transform_google_file_data(self):
+        """Test transformation of Google-style file_data format."""
+        content_block = {
+            "file_data": {
+                "mime_type": "image/png",
+                "file_uri": "gs://bucket/path/to/image.png",
+            }
+        }
+        result = _transform_langchain_content_block(content_block)
+        assert result == {
+            "type": "uri",
+            "modality": "image",
+            "mime_type": "image/png",
+            "uri": "gs://bucket/path/to/image.png",
+        }
+
+
+@pytest.mark.parametrize(
+    "ai_type,expected_system",
+    [
+        # Real LangChain _type values (from _llm_type properties)
+        # OpenAI
+        ("openai-chat", "openai-chat"),
+        ("openai", "openai"),
+        # Azure OpenAI
+        ("azure-openai-chat", "azure-openai-chat"),
+        ("azure", "azure"),
+        # Anthropic
+        ("anthropic-chat", "anthropic-chat"),
+        # Google
+        ("vertexai", "vertexai"),
+        ("chat-google-generative-ai", "chat-google-generative-ai"),
+        ("google_gemini", "google_gemini"),
+        # AWS Bedrock
+        ("amazon_bedrock_chat", "amazon_bedrock_chat"),
+        ("amazon_bedrock", "amazon_bedrock"),
+        # Cohere
+        ("cohere-chat", "cohere-chat"),
+        # Ollama
+        ("chat-ollama", "chat-ollama"),
+        ("ollama-llm", "ollama-llm"),
+        # Mistral
+        ("mistralai-chat", "mistralai-chat"),
+        # Fireworks
+        ("fireworks-chat", "fireworks-chat"),
+        ("fireworks", "fireworks"),
+        # HuggingFace
+        ("huggingface-chat-wrapper", "huggingface-chat-wrapper"),
+        # Groq
+        ("groq-chat", "groq-chat"),
+        # NVIDIA
+        ("chat-nvidia-ai-playground", "chat-nvidia-ai-playground"),
+        # xAI
+        ("xai-chat", "xai-chat"),
+        # DeepSeek
+        ("chat-deepseek", "chat-deepseek"),
+        # Edge cases
+        ("", None),
+        (None, None),
+    ],
+)
+def test_langchain_ai_system_detection(
+    sentry_init,
+    capture_items,
+    ai_type,
+    expected_system,
+):
+    sentry_init(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+
+    callback = SentryLangchainCallback()
+
+    run_id = "test-ai-system-uuid"
+    serialized = {"_type": ai_type} if ai_type is not None else {}
+    prompts = ["Test prompt"]
+    items = capture_items("span")
+
+    callback.on_llm_start(
+        serialized=serialized,
+        prompts=prompts,
+        run_id=run_id,
+        invocation_params={"_type": ai_type, "model": "test-model"},
+    )
+
+    generation = Mock(text="Test response", message=None)
+    response = Mock(generations=[[generation]])
+    callback.on_llm_end(response=response, run_id=run_id)
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    llm_spans = [
+        span
+        for span in spans
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.text_completion"
+    ]
+
+    assert len(llm_spans) > 0
+    llm_span = llm_spans[0]
+
+    if expected_system is not None:
+        assert llm_span["attributes"][ATTRIBUTE.GEN_AI_PROVIDER_NAME] == expected_system
+    else:
+        assert ATTRIBUTE.GEN_AI_PROVIDER_NAME not in llm_span.get("attributes", {})
+
+
+class TestTransformLangchainMessageContent:
+    """Tests for _transform_langchain_message_content function."""
+
+    def test_transform_string_content(self):
+        """Test that string content is returned unchanged."""
+        result = _transform_langchain_message_content("Hello, world!")
+        assert result == "Hello, world!"
+
+    def test_transform_list_with_text_blocks(self):
+        """Test transformation of list with text blocks (unchanged)."""
+        content = [
+            {"type": "text", "text": "First message"},
+            {"type": "text", "text": "Second message"},
+        ]
+        result = _transform_langchain_message_content(content)
+        assert result == content
+
+    def test_transform_list_with_image_blocks(self):
+        """Test transformation of list containing image blocks."""
+        content = [
+            {"type": "text", "text": "Check out this image:"},
+            {
+                "type": "image",
+                "base64": "/9j/4AAQSkZJRgABAQAAAQABAAD...",
+                "mime_type": "image/jpeg",
+            },
+        ]
+        result = _transform_langchain_message_content(content)
+        assert len(result) == 2
+        assert result[0] == {"type": "text", "text": "Check out this image:"}
+        assert result[1] == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/jpeg",
+            "content": "/9j/4AAQSkZJRgABAQAAAQABAAD...",
+        }
+
+    def test_transform_list_with_mixed_content(self):
+        """Test transformation of list with mixed content types."""
+        content = [
+            {"type": "text", "text": "Here are some files:"},
+            {
+                "type": "image",
+                "url": "https://example.com/image.jpg",
+                "mime_type": "image/jpeg",
+            },
+            {
+                "type": "file",
+                "file_id": "doc-123",
+                "mime_type": "application/pdf",
+            },
+            {"type": "audio", "base64": "audio_data...", "mime_type": "audio/mp3"},
+        ]
+        result = _transform_langchain_message_content(content)
+        assert len(result) == 4
+        assert result[0] == {"type": "text", "text": "Here are some files:"}
+        assert result[1] == {
+            "type": "uri",
+            "modality": "image",
+            "mime_type": "image/jpeg",
+            "uri": "https://example.com/image.jpg",
+        }
+        assert result[2] == {
+            "type": "file",
+            "modality": "document",
+            "mime_type": "application/pdf",
+            "file_id": "doc-123",
+        }
+        assert result[3] == {
+            "type": "blob",
+            "modality": "audio",
+            "mime_type": "audio/mp3",
+            "content": "audio_data...",
+        }
+
+    def test_transform_list_with_non_dict_items(self):
+        """Test transformation handles non-dict items in list."""
+        content = ["plain string", {"type": "text", "text": "dict text"}]
+        result = _transform_langchain_message_content(content)
+        assert result == ["plain string", {"type": "text", "text": "dict text"}]
+
+    def test_transform_tuple_content(self):
+        """Test transformation of tuple content."""
+        content = (
+            {"type": "text", "text": "Message"},
+            {"type": "image", "base64": "data...", "mime_type": "image/png"},
+        )
+        result = _transform_langchain_message_content(content)
+        assert len(result) == 2
+        assert result[1] == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/png",
+            "content": "data...",
+        }
+
+    def test_transform_list_with_legacy_image_url(self):
+        """Test transformation of list containing legacy image_url blocks."""
+        content = [
+            {"type": "text", "text": "Check this:"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ..."},
+            },
+        ]
+        result = _transform_langchain_message_content(content)
+        assert len(result) == 2
+        assert result[0] == {"type": "text", "text": "Check this:"}
+        assert result[1] == {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/jpeg",
+            "content": "/9j/4AAQ...",
+        }
+
+
+@pytest.mark.parametrize(
+    "data_collection,expected_present,expected_absent",
+    [
+        pytest.param(
+            {"gen_ai": {"inputs": True, "outputs": False}},
+            {
+                ATTRIBUTE.GEN_AI_REQUEST_MESSAGES: [
+                    {"role": "user", "content": "How many letters in the word eudca"}
+                ],
+                ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS: [
+                    {"type": "text", "content": "You are a helpful assistant."}
+                ],
+            },
+            [ATTRIBUTE.GEN_AI_RESPONSE_TEXT],
+            id="gen-ai-inputs-enabled-outputs-disabled",
+        ),
+        pytest.param(
+            {"gen_ai": {"inputs": False, "outputs": True}},
+            {ATTRIBUTE.GEN_AI_RESPONSE_TEXT: "the model response"},
+            [
+                ATTRIBUTE.GEN_AI_REQUEST_MESSAGES,
+                ATTRIBUTE.GEN_AI_SYSTEM_INSTRUCTIONS,
+            ],
+            id="gen-ai-outputs-enabled-inputs-disabled",
+        ),
+    ],
+)
+def test_langchain_chat_data_collection(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    nonstreaming_chat_completions_model_response,
+    data_collection,
+    expected_present,
+    expected_absent,
+):
+    sentry_init_kwargs = dict(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    if data_collection is not None:
+        sentry_init_kwargs["data_collection"] = data_collection
+
+    sentry_init(**sentry_init_kwargs)
+
+    request_headers = {}
+    # Changed in https://github.com/langchain-ai/langchain/pull/32655
+    if LANGCHAIN_OPENAI_VERSION >= (0, 3, 32):
+        request_headers["X-Stainless-Raw-Response"] = "True"
+
+    model_response = get_model_response(
+        nonstreaming_chat_completions_model_response(
+            response_id="chat-id",
+            response_model="response-model-id",
+            message_content="the model response",
+            created=10000000,
+            usage=CompletionUsage(
+                prompt_tokens=20,
+                completion_tokens=10,
+                total_tokens=30,
+            ),
+        ),
+        serialize_pydantic=True,
+        request_headers=request_headers,
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+
+    captured = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        llm.invoke(
+            [
+                SystemMessage(content="You are a helpful assistant."),
+                HumanMessage(content="How many letters in the word eudca"),
+            ]
+        )
+
+    bugtracking.flush()
+    spans = [item.payload for item in captured]
+    (span,) = [
+        s for s in spans if s["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    ]
+    span_data = span["attributes"]
+
+    for key, expected in expected_present.items():
+        assert key in span_data, f"{key} should have been collected"
+        actual = span_data[key]
+        if isinstance(expected, (list, dict)):
+            actual = json.loads(actual)
+        assert actual == expected
+
+    for key in expected_absent:
+        assert key not in span_data, f"{key} should not have been collected"
+
+    assert span_data[ATTRIBUTE.GEN_AI_REQUEST_MODEL] == "gpt-3.5-turbo"
+    assert span_data[ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai-chat"
+    assert span_data[ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 30
+
+
+@pytest.mark.parametrize(
+    "data_collection,expected_present,expected_absent",
+    [
+        pytest.param(
+            {"gen_ai": {"inputs": True, "outputs": False}},
+            {
+                ATTRIBUTE.GEN_AI_REQUEST_MESSAGES: [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": "What is the capital of France?",
+                        },
+                    }
+                ],
+            },
+            [ATTRIBUTE.GEN_AI_RESPONSE_TEXT],
+            id="gen-ai-inputs-enabled-outputs-disabled",
+        ),
+        pytest.param(
+            {"gen_ai": {"inputs": False, "outputs": True}},
+            {ATTRIBUTE.GEN_AI_RESPONSE_TEXT: "The capital of France is Paris."},
+            [ATTRIBUTE.GEN_AI_REQUEST_MESSAGES],
+            id="gen-ai-outputs-enabled-inputs-disabled",
+        ),
+    ],
+)
+def test_langchain_text_completion_data_collection(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    data_collection,
+    expected_present,
+    expected_absent,
+):
+    sentry_init_kwargs = dict(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    if data_collection is not None:
+        sentry_init_kwargs["data_collection"] = data_collection
+
+    sentry_init(**sentry_init_kwargs)
+
+    model_response = get_model_response(
+        Completion(
+            id="completion-id",
+            object="text_completion",
+            created=10000000,
+            model="gpt-3.5-turbo",
+            choices=[
+                CompletionChoice(
+                    index=0,
+                    finish_reason="stop",
+                    text="The capital of France is Paris.",
+                )
+            ],
+            usage=CompletionUsage(
+                prompt_tokens=10,
+                completion_tokens=15,
+                total_tokens=25,
+            ),
+        ),
+        serialize_pydantic=True,
+    )
+
+    model = OpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0.7,
+        max_tokens=100,
+        openai_api_key="badkey",
+    )
+
+    captured = capture_items("span")
+
+    with patch.object(
+        model.client._client._client,
+        "send",
+        return_value=model_response,
+    ):
+        model.invoke("What is the capital of France?")
+
+    bugtracking.flush()
+    spans = [item.payload for item in captured]
+    (span,) = [
+        s
+        for s in spans
+        if s["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.text_completion"
+    ]
+    span_data = span["attributes"]
+
+    for key, expected in expected_present.items():
+        assert key in span_data, f"{key} should have been collected"
+        actual = span_data[key]
+        if isinstance(expected, (list, dict)):
+            actual = json.loads(actual)
+        assert actual == expected
+
+    for key in expected_absent:
+        assert key not in span_data, f"{key} should not have been collected"
+
+    assert span_data[ATTRIBUTE.GEN_AI_REQUEST_MODEL] == "gpt-3.5-turbo"
+    assert span_data[ATTRIBUTE.GEN_AI_PROVIDER_NAME] == "openai"
+    assert span_data[ATTRIBUTE.GEN_AI_REQUEST_TEMPERATURE] == 0.7
+    assert span_data[ATTRIBUTE.GEN_AI_USAGE_TOTAL_TOKENS] == 25
+
+
+@pytest.mark.parametrize(
+    "data_collection,expected_present,expected_absent",
+    [
+        pytest.param(
+            {"gen_ai": {"inputs": True, "outputs": False}},
+            [ATTRIBUTE.GEN_AI_TOOL_DEFINITIONS],
+            [
+                # REQUEST_AVAILABLE_TOOLS is the legacy value set when data collection is not enabled
+                ATTRIBUTE.GEN_AI_REQUEST_AVAILABLE_TOOLS,
+                ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS,
+            ],
+            id="gen-ai-inputs-enabled-outputs-disabled-only-tool-definitions-collected",
+        ),
+        pytest.param(
+            {"gen_ai": {"inputs": False, "outputs": True}},
+            [ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS],
+            [
+                ATTRIBUTE.GEN_AI_TOOL_DEFINITIONS,
+                ATTRIBUTE.GEN_AI_REQUEST_AVAILABLE_TOOLS,
+            ],
+            id="gen-ai-outputs-enabled-inputs-disabled-only-response-tool-calls-collected",
+        ),
+    ],
+)
+def test_langchain_data_collection_tools(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_responses,
+    data_collection,
+    expected_present,
+    expected_absent,
+):
+    sentry_init_kwargs = dict(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    if data_collection is not None:
+        sentry_init_kwargs["data_collection"] = data_collection
+
+    sentry_init(**sentry_init_kwargs)
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are very powerful assistant, but don't know current events",
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    model_responses = streaming_chat_completions_model_responses()
+
+    tool_response = get_model_response(
+        server_side_event_chunks(next(model_responses), include_event_type=False)
+    )
+    final_response = get_model_response(
+        server_side_event_chunks(next(model_responses), include_event_type=False)
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt)
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+
+    captured = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        agent_executor.invoke({"input": "How many letters in the word eudca"})
+
+    bugtracking.flush()
+    spans = [item.payload for item in captured]
+    chat_spans = [
+        s["attributes"]
+        for s in spans
+        if s["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    ]
+
+    assert len(chat_spans) == 2
+
+    # The first chat span is the one that requests the tool call
+    for key in expected_present:
+        assert key in chat_spans[0], f"{key} should have been collected"
+        assert "get_word_length" in chat_spans[0][key]
+
+    for key in expected_absent:
+        assert key not in chat_spans[0], f"{key} should not have been collected"
+
+    # Tool definitions are gated the same way on every span they are set on
+    for key in (
+        ATTRIBUTE.GEN_AI_TOOL_DEFINITIONS,
+        ATTRIBUTE.GEN_AI_REQUEST_AVAILABLE_TOOLS,
+    ):
+        collected = key in expected_present
+        assert (key in chat_spans[1]) is collected
+
+
+@pytest.mark.parametrize(
+    "data_collection,tool_calls_collected",
+    [
+        pytest.param(
+            {"gen_ai": {"inputs": True, "outputs": True}},
+            True,
+            id="gen-ai-inputs-enabled-request-tool-calls-collected",
+        ),
+        pytest.param(
+            {"gen_ai": {"inputs": False, "outputs": True}},
+            False,
+            id="gen-ai-inputs-disabled-request-tool-calls-not-collected",
+        ),
+    ],
+)
+def test_langchain_data_collection_request_tool_call_params(
+    sentry_init,
+    capture_items,
+    data_collection,
+    tool_calls_collected,
+):
+    sentry_init_kwargs = dict(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    if data_collection is not None:
+        sentry_init_kwargs["data_collection"] = data_collection
+
+    sentry_init(**sentry_init_kwargs)
+
+    callback = SentryLangchainCallback()
+
+    captured = capture_items("span")
+
+    callback.on_chat_model_start(
+        serialized={},
+        messages=[[HumanMessage(content="How many letters in the word eudca")]],
+        run_id="test-request-tool-calls-uuid",
+        invocation_params={
+            "model": "gpt-3.5-turbo",
+            "function_call": {"name": "get_word_length"},
+        },
+    )
+    callback.on_llm_end(
+        response=LLMResult(generations=[[]]),
+        run_id="test-request-tool-calls-uuid",
+    )
+
+    bugtracking.flush()
+    spans = [item.payload for item in captured]
+    (span_data,) = [
+        s["attributes"]
+        for s in spans
+        if s["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.chat"
+    ]
+
+    if tool_calls_collected:
+        assert "get_word_length" in span_data[ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS]
+    else:
+        assert ATTRIBUTE.GEN_AI_RESPONSE_TOOL_CALLS not in span_data
+
+    assert span_data[ATTRIBUTE.GEN_AI_REQUEST_MODEL] == "gpt-3.5-turbo"
+
+
+@pytest.mark.parametrize(
+    "data_collection,expected_present,expected_absent",
+    [
+        pytest.param(
+            {"gen_ai": {"inputs": True, "outputs": False}},
+            {ATTRIBUTE.GEN_AI_TOOL_CALL_ARGUMENTS: {"word": "eudca"}},
+            [ATTRIBUTE.GEN_AI_TOOL_CALL_RESULT],
+            id="gen-ai-inputs-enabled-outputs-disabled",
+        ),
+        pytest.param(
+            {"gen_ai": {"inputs": False, "outputs": True}},
+            {ATTRIBUTE.GEN_AI_TOOL_CALL_RESULT: 5},
+            [ATTRIBUTE.GEN_AI_TOOL_CALL_ARGUMENTS],
+            id="gen-ai-outputs-enabled-inputs-disabled",
+        ),
+    ],
+)
+def test_langchain_tool_execution_data_collection(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_responses,
+    data_collection,
+    expected_present,
+    expected_absent,
+):
+    sentry_init_kwargs = dict(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    if data_collection is not None:
+        sentry_init_kwargs["data_collection"] = data_collection
+
+    sentry_init(**sentry_init_kwargs)
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are very powerful assistant, but don't know current events",
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    model_responses = streaming_chat_completions_model_responses()
+
+    tool_response = get_model_response(
+        server_side_event_chunks(next(model_responses), include_event_type=False)
+    )
+    final_response = get_model_response(
+        server_side_event_chunks(next(model_responses), include_event_type=False)
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt)
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+
+    captured = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        agent_executor.invoke({"input": "How many letters in the word eudca"})
+
+    bugtracking.flush()
+    spans = [item.payload for item in captured]
+    span_data = next(
+        s["attributes"]
+        for s in spans
+        if s["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.execute_tool"
+    )
+
+    for key, expected in expected_present.items():
+        assert key in span_data, f"{key} should have been collected"
+        actual = span_data[key]
+        if isinstance(expected, (list, dict)):
+            actual = json.loads(actual)
+        assert actual == expected
+
+    for key in expected_absent:
+        assert key not in span_data, f"{key} should not have been collected"
+
+    assert span_data[ATTRIBUTE.GEN_AI_TOOL_NAME] == "get_word_length"
+    assert span_data[ATTRIBUTE.GEN_AI_OPERATION_NAME] == "execute_tool"
+
+
+@pytest.mark.parametrize("agent_method", ["invoke", "stream"])
+@pytest.mark.parametrize(
+    "data_collection,expected_present,expected_absent",
+    [
+        pytest.param(
+            {"gen_ai": {"inputs": True, "outputs": False}},
+            {ATTRIBUTE.GEN_AI_REQUEST_MESSAGES: ["How many letters in the word eudca"]},
+            [ATTRIBUTE.GEN_AI_RESPONSE_TEXT],
+            id="gen-ai-inputs-enabled-outputs-disabled",
+        ),
+        pytest.param(
+            {"gen_ai": {"inputs": False, "outputs": True}},
+            {ATTRIBUTE.GEN_AI_RESPONSE_TEXT: "The word eudca has 5 letters."},
+            [ATTRIBUTE.GEN_AI_REQUEST_MESSAGES],
+            id="gen-ai-outputs-enabled-inputs-disabled",
+        ),
+    ],
+)
+def test_langchain_agent_executor_data_collection(
+    sentry_init,
+    capture_items,
+    get_model_response,
+    server_side_event_chunks,
+    streaming_chat_completions_model_responses,
+    data_collection,
+    expected_present,
+    expected_absent,
+    agent_method,
+):
+    sentry_init_kwargs = dict(
+        integrations=[LangchainIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        traces_sample_rate=1.0,
+    )
+    if data_collection is not None:
+        sentry_init_kwargs["data_collection"] = data_collection
+
+    sentry_init(**sentry_init_kwargs)
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are very powerful assistant, but don't know current events",
+            ),
+            ("user", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    model_responses = streaming_chat_completions_model_responses()
+
+    tool_response = get_model_response(
+        server_side_event_chunks(next(model_responses), include_event_type=False)
+    )
+    final_response = get_model_response(
+        server_side_event_chunks(next(model_responses), include_event_type=False)
+    )
+
+    llm = ChatOpenAI(
+        model_name="gpt-3.5-turbo",
+        temperature=0,
+        openai_api_key="badkey",
+    )
+    agent = create_openai_tools_agent(llm, [get_word_length], prompt)
+    agent_executor = AgentExecutor(agent=agent, tools=[get_word_length], verbose=True)
+
+    captured = capture_items("span")
+
+    with patch.object(
+        llm.client._client._client,
+        "send",
+        side_effect=[tool_response, final_response],
+    ):
+        if agent_method == "invoke":
+            agent_executor.invoke({"input": "How many letters in the word eudca"})
+        else:
+            list(agent_executor.stream({"input": "How many letters in the word eudca"}))
+
+    bugtracking.flush()
+    spans = [item.payload for item in captured]
+    span_data = next(
+        s["attributes"]
+        for s in spans
+        if s["attributes"].get(ATTRIBUTE.SENTRY_OP) == "gen_ai.invoke_agent"
+    )
+
+    for key, expected in expected_present.items():
+        assert key in span_data, f"{key} should have been collected"
+        actual = span_data[key]
+        if isinstance(expected, (list, dict)):
+            actual = json.loads(actual)
+        assert actual == expected
+
+    for key in expected_absent:
+        assert key not in span_data, f"{key} should not have been collected"
+
+    assert span_data[ATTRIBUTE.GEN_AI_OPERATION_NAME] == "invoke_agent"

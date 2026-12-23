@@ -1,0 +1,755 @@
+import asyncio
+import os
+from datetime import datetime
+from unittest import mock
+
+import pytest
+from sentry_conventions.attributes import ATTRIBUTE
+from sqlalchemy import Column, ForeignKey, Integer, String, create_engine, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import relationship, sessionmaker
+from sqlalchemy.util import greenlet_spawn
+
+import bugtracking
+from bugtracking import capture_message
+from bugtracking.integrations.sqlalchemy import SqlalchemyIntegration
+from bugtracking.tracing_utils import record_sql_queries
+
+
+def test_orm_queries(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        data_collection={"database_query_data": True},
+    )
+
+    Base = declarative_base()
+
+    class Person(Base):
+        __tablename__ = "person"
+        id = Column(Integer, primary_key=True)
+        name = Column(String(250), nullable=False)
+
+    class Address(Base):
+        __tablename__ = "address"
+        id = Column(Integer, primary_key=True)
+        street_name = Column(String(250))
+        street_number = Column(String(250))
+        post_code = Column(String(250), nullable=False)
+        person_id = Column(Integer, ForeignKey("person.id"))
+        person = relationship(Person)
+
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}
+    )
+    Base.metadata.create_all(engine)
+
+    Session = sessionmaker(bind=engine)
+    session = Session()
+
+    bob = Person(name="Bob")
+    session.add(bob)
+
+    assert session.query(Person).first() == bob
+
+    items = capture_items("event")
+    capture_message("hi")
+    (event,) = (item.payload for item in items)
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    assert event["breadcrumbs"]["values"][-2:] == [
+        {
+            "category": "query",
+            "data": {"db.params": ["Bob"], "db.paramstyle": "qmark"},
+            "message": "INSERT INTO person (name) VALUES (?)",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {"db.params": [1, 0], "db.paramstyle": "qmark"},
+            "message": "SELECT person.id AS person_id, person.name AS person_name \n"
+            "FROM person\n"
+            " LIMIT ? OFFSET ?",
+            "type": "default",
+        },
+    ]
+
+
+def test_transactions(
+    sentry_init,
+    capture_items,
+    render_span_tree,
+):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        data_collection={"database_query_data": True},
+        traces_sample_rate=1.0,
+    )
+
+    Base = declarative_base()
+
+    class Person(Base):
+        __tablename__ = "person"
+        id = Column(Integer, primary_key=True)
+        name = Column(String(250), nullable=False)
+
+    class Address(Base):
+        __tablename__ = "address"
+        id = Column(Integer, primary_key=True)
+        street_name = Column(String(250))
+        street_number = Column(String(250))
+        post_code = Column(String(250), nullable=False)
+        person_id = Column(Integer, ForeignKey("person.id"))
+        person = relationship(Person)
+
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}
+    )
+    Base.metadata.create_all(engine)
+
+    Session = sessionmaker(bind=engine)
+    session = Session()
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="custom parent"):
+        with session.begin_nested():
+            session.query(Person).first()
+
+        for _ in range(2):
+            with pytest.raises(IntegrityError):
+                with session.begin_nested():
+                    session.add(Person(id=1, name="bob"))
+                    session.add(Person(id=1, name="bob"))
+
+        with session.begin_nested():
+            session.query(Person).first()
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    sqlalchemy_spans = [
+        span
+        for span in spans
+        if span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.db.sqlalchemy"
+    ]
+    for span in sqlalchemy_spans:
+        assert span["attributes"][ATTRIBUTE.DB_SYSTEM_NAME] == "sqlite"
+        assert span["attributes"][ATTRIBUTE.DB_DRIVER_NAME] == "pysqlite"
+        assert span["attributes"][ATTRIBUTE.DB_NAMESPACE] == ":memory:"
+        assert ATTRIBUTE.SERVER_PORT not in span["attributes"]
+
+    assert (
+        render_span_tree(spans)
+        == """\
+- sentry.op=null: name="custom parent"
+  - sentry.op="db": name="SAVEPOINT sa_savepoint_1"
+  - sentry.op="db": name="SELECT person.id AS person_id, person.name AS person_name \\nFROM person\\n LIMIT ? OFFSET ?"
+  - sentry.op="db": name="RELEASE SAVEPOINT sa_savepoint_1"
+  - sentry.op="db": name="SAVEPOINT sa_savepoint_2"
+  - sentry.op="db": name="INSERT INTO person (id, name) VALUES (?, ?)"
+  - sentry.op="db": name="ROLLBACK TO SAVEPOINT sa_savepoint_2"
+  - sentry.op="db": name="SAVEPOINT sa_savepoint_3"
+  - sentry.op="db": name="INSERT INTO person (id, name) VALUES (?, ?)"
+  - sentry.op="db": name="ROLLBACK TO SAVEPOINT sa_savepoint_3"
+  - sentry.op="db": name="SAVEPOINT sa_savepoint_4"
+  - sentry.op="db": name="SELECT person.id AS person_id, person.name AS person_name \\nFROM person\\n LIMIT ? OFFSET ?"
+  - sentry.op="db": name="RELEASE SAVEPOINT sa_savepoint_4"\
+"""
+    )
+
+
+def test_transactions_no_engine_url(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        data_collection={"database_query_data": True},
+        traces_sample_rate=1.0,
+    )
+
+    Base = declarative_base()
+
+    class Person(Base):
+        __tablename__ = "person"
+        id = Column(Integer, primary_key=True)
+        name = Column(String(250), nullable=False)
+
+    class Address(Base):
+        __tablename__ = "address"
+        id = Column(Integer, primary_key=True)
+        street_name = Column(String(250))
+        street_number = Column(String(250))
+        post_code = Column(String(250), nullable=False)
+        person_id = Column(Integer, ForeignKey("person.id"))
+        person = relationship(Person)
+
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}
+    )
+    engine.url = None
+    Base.metadata.create_all(engine)
+
+    Session = sessionmaker(bind=engine)
+    session = Session()
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="custom parent"):
+        with session.begin_nested():
+            session.query(Person).first()
+
+        for _ in range(2):
+            with pytest.raises(IntegrityError):
+                with session.begin_nested():
+                    session.add(Person(id=1, name="bob"))
+                    session.add(Person(id=1, name="bob"))
+
+        with session.begin_nested():
+            session.query(Person).first()
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    sqlalchemy_spans = [
+        span
+        for span in spans
+        if span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.db.sqlalchemy"
+    ]
+    for span in sqlalchemy_spans:
+        assert span["attributes"][ATTRIBUTE.DB_SYSTEM_NAME] == "sqlite"
+        assert span["attributes"][ATTRIBUTE.DB_DRIVER_NAME] == "pysqlite"
+        assert ATTRIBUTE.DB_NAME not in span["attributes"]
+        assert ATTRIBUTE.SERVER_PORT not in span["attributes"]
+
+
+def test_long_sql_query_preserved(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        traces_sample_rate=1,
+        integrations=[SqlalchemyIntegration()],
+    )
+
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}
+    )
+    items = capture_items("span")
+    with bugtracking.start_span(name="custom parent"):
+        with engine.connect() as con:
+            con.execute(text(" UNION ".join("SELECT {}".format(i) for i in range(100))))
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    name = spans[0]["name"]
+    assert name.startswith("SELECT 0 UNION SELECT 1")
+    assert name.endswith("SELECT 98 UNION SELECT 99")
+
+
+def test_engine_name_not_string(
+    sentry_init,
+):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+    )
+
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}
+    )
+    engine.dialect.name = b"sqlite"
+
+    with engine.connect() as con:
+        con.execute(text("SELECT 0"))
+
+
+def test_query_source_disabled(
+    sentry_init,
+    capture_items,
+):
+    sentry_options = {
+        "integrations": [SqlalchemyIntegration()],
+        "traces_sample_rate": 1.0,
+        "enable_db_query_source": False,
+        "db_query_source_threshold_ms": 0,
+    }
+
+    sentry_init(**sentry_options)
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        Base = declarative_base()
+
+        class Person(Base):
+            __tablename__ = "person"
+            id = Column(Integer, primary_key=True)
+            name = Column(String(250), nullable=False)
+
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
+        Base.metadata.create_all(engine)
+
+        Session = sessionmaker(bind=engine)
+        session = Session()
+
+        bob = Person(name="Bob")
+        session.add(bob)
+
+        assert session.query(Person).first() == bob
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    for span in spans:
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "db" and span[
+            "name"
+        ].startswith("SELECT person"):
+            attributes = span["attributes"]
+
+            assert ATTRIBUTE.CODE_LINE_NUMBER not in attributes
+            assert ATTRIBUTE.CODE_NAMESPACE not in attributes
+            assert ATTRIBUTE.CODE_FILE_PATH not in attributes
+            assert ATTRIBUTE.CODE_FUNCTION not in attributes
+            break
+    else:
+        raise AssertionError("No db span found")
+
+
+@pytest.mark.parametrize("enable_db_query_source", [None, True])
+def test_query_source_enabled(
+    sentry_init,
+    capture_items,
+    enable_db_query_source,
+):
+    sentry_options = {
+        "integrations": [SqlalchemyIntegration()],
+        "traces_sample_rate": 1.0,
+        "db_query_source_threshold_ms": 0,
+    }
+
+    if enable_db_query_source is not None:
+        sentry_options["enable_db_query_source"] = enable_db_query_source
+
+    sentry_init(**sentry_options)
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        Base = declarative_base()
+
+        class Person(Base):
+            __tablename__ = "person"
+            id = Column(Integer, primary_key=True)
+            name = Column(String(250), nullable=False)
+
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
+        Base.metadata.create_all(engine)
+
+        Session = sessionmaker(bind=engine)
+        session = Session()
+
+        bob = Person(name="Bob")
+        session.add(bob)
+
+        assert session.query(Person).first() == bob
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    for span in spans:
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "db" and span[
+            "name"
+        ].startswith("SELECT person"):
+            attributes = span["attributes"]
+
+            assert ATTRIBUTE.CODE_LINE_NUMBER in attributes
+            assert ATTRIBUTE.CODE_NAMESPACE in attributes
+            assert ATTRIBUTE.CODE_FILE_PATH in attributes
+            assert ATTRIBUTE.CODE_FUNCTION in attributes
+            break
+    else:
+        raise AssertionError("No db span found")
+
+
+def test_query_source(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=0,
+    )
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        Base = declarative_base()
+
+        class Person(Base):
+            __tablename__ = "person"
+            id = Column(Integer, primary_key=True)
+            name = Column(String(250), nullable=False)
+
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
+        Base.metadata.create_all(engine)
+
+        Session = sessionmaker(bind=engine)
+        session = Session()
+
+        bob = Person(name="Bob")
+        session.add(bob)
+
+        assert session.query(Person).first() == bob
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    for span in spans:
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "db" and span[
+            "name"
+        ].startswith("SELECT person"):
+            attributes = span["attributes"]
+
+            assert ATTRIBUTE.CODE_LINE_NUMBER in attributes
+            assert ATTRIBUTE.CODE_NAMESPACE in attributes
+            assert ATTRIBUTE.CODE_FILE_PATH in attributes
+            assert ATTRIBUTE.CODE_FUNCTION in attributes
+
+            assert type(attributes.get(ATTRIBUTE.CODE_LINE_NUMBER)) == int
+            assert attributes.get(ATTRIBUTE.CODE_LINE_NUMBER) > 0
+            assert (
+                attributes.get(ATTRIBUTE.CODE_NAMESPACE)
+                == "tests.integrations.sqlalchemy.test_sqlalchemy"
+            )
+            assert attributes.get(ATTRIBUTE.CODE_FILE_PATH).endswith(
+                "tests/integrations/sqlalchemy/test_sqlalchemy.py"
+            )
+
+            is_relative_path = attributes.get(ATTRIBUTE.CODE_FILE_PATH)[0] != os.sep
+            assert is_relative_path
+
+            assert attributes.get(ATTRIBUTE.CODE_FUNCTION) == "test_query_source"
+            break
+    else:
+        raise AssertionError("No db span found")
+
+
+def test_query_source_through_async_bridge(sentry_init, capture_items):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=0,
+    )
+    engine = create_engine("sqlite:///:memory:")
+
+    async def query_from_coroutine():
+        with engine.connect() as connection:
+            # As SQLAlchemy's asyncio extension does, run the sync call in
+            # SQLAlchemy's bridge greenlet, whose own frames hold no
+            # application code.
+            await greenlet_spawn(connection.execute, text("SELECT 1"))
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="custom parent"):
+        asyncio.run(query_from_coroutine())
+    bugtracking.flush()
+
+    sources = [
+        item.payload["attributes"].get(ATTRIBUTE.CODE_FUNCTION)
+        for item in items
+        if item.payload["name"] == "SELECT 1"
+    ]
+    assert sources == ["query_from_coroutine"]
+
+
+def test_query_source_with_module_in_search_path(
+    sentry_init,
+    capture_items,
+):
+    """
+    Test that query source is relative to the path of the module it ran in
+    """
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=0,
+    )
+
+    from sqlalchemy_helpers.helpers import (
+        add_model_to_session,
+        query_first_model_from_session,
+    )
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="custom parent"):
+        Base = declarative_base()
+
+        class Person(Base):
+            __tablename__ = "person"
+            id = Column(Integer, primary_key=True)
+            name = Column(String(250), nullable=False)
+
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
+        Base.metadata.create_all(engine)
+
+        Session = sessionmaker(bind=engine)
+        session = Session()
+
+        bob = Person(name="Bob")
+
+        add_model_to_session(bob, session)
+
+        assert query_first_model_from_session(Person, session) == bob
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    for span in spans:
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "db" and span[
+            "name"
+        ].startswith("SELECT person"):
+            attributes = span["attributes"]
+
+            assert ATTRIBUTE.CODE_LINE_NUMBER in attributes
+            assert ATTRIBUTE.CODE_NAMESPACE in attributes
+            assert ATTRIBUTE.CODE_FILE_PATH in attributes
+            assert ATTRIBUTE.CODE_FUNCTION in attributes
+
+            assert type(attributes.get(ATTRIBUTE.CODE_LINE_NUMBER)) == int
+            assert attributes.get(ATTRIBUTE.CODE_LINE_NUMBER) > 0
+            assert (
+                attributes.get(ATTRIBUTE.CODE_NAMESPACE) == "sqlalchemy_helpers.helpers"
+            )
+            assert (
+                attributes.get(ATTRIBUTE.CODE_FILE_PATH)
+                == "sqlalchemy_helpers/helpers.py"
+            )
+
+            is_relative_path = attributes.get(ATTRIBUTE.CODE_FILE_PATH)[0] != os.sep
+            assert is_relative_path
+
+            assert (
+                attributes.get(ATTRIBUTE.CODE_FUNCTION)
+                == "query_first_model_from_session"
+            )
+            break
+    else:
+        raise AssertionError("No db span found")
+
+
+def test_no_query_source_if_duration_too_short(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=100,
+    )
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        Base = declarative_base()
+
+        class Person(Base):
+            __tablename__ = "person"
+            id = Column(Integer, primary_key=True)
+            name = Column(String(250), nullable=False)
+
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
+        Base.metadata.create_all(engine)
+
+        Session = sessionmaker(bind=engine)
+        session = Session()
+
+        bob = Person(name="Bob")
+        session.add(bob)
+
+        class fake_record_sql_queries:
+            def __init__(self, *args, **kwargs):
+                self._ctx_mgr = record_sql_queries(*args, **kwargs)
+
+            def __enter__(self):
+                self.span = self._ctx_mgr.__enter__()
+                self.span._start_timestamp = datetime(2024, 1, 1, microsecond=0)
+                self.span._end_timestamp = datetime(2024, 1, 1, microsecond=99999)
+                return self.span
+
+            def __exit__(self, type, value, traceback):
+                self.span._end_timestamp = None
+                self._ctx_mgr.__exit__(type, value, traceback)
+
+        with mock.patch(
+            "bugtracking.integrations.sqlalchemy.record_sql_queries",
+            fake_record_sql_queries,
+        ):
+            assert session.query(Person).first() == bob
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    for span in spans:
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "db" and span[
+            "name"
+        ].startswith("SELECT person"):
+            attributes = span["attributes"]
+
+            assert ATTRIBUTE.CODE_LINE_NUMBER not in attributes
+            assert ATTRIBUTE.CODE_NAMESPACE not in attributes
+            assert ATTRIBUTE.CODE_FILE_PATH not in attributes
+            assert ATTRIBUTE.CODE_FUNCTION not in attributes
+            break
+    else:
+        raise AssertionError("No db span found")
+
+
+def test_query_source_if_duration_over_threshold(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        traces_sample_rate=1.0,
+        enable_db_query_source=True,
+        db_query_source_threshold_ms=100,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        Base = declarative_base()
+
+        class Person(Base):
+            __tablename__ = "person"
+            id = Column(Integer, primary_key=True)
+            name = Column(String(250), nullable=False)
+
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
+        Base.metadata.create_all(engine)
+
+        Session = sessionmaker(bind=engine)
+        session = Session()
+
+        bob = Person(name="Bob")
+        session.add(bob)
+
+        class fake_record_sql_queries:
+            def __init__(self, *args, **kwargs):
+                self._ctx_mgr = record_sql_queries(*args, **kwargs)
+
+            def __enter__(self):
+                self.span = self._ctx_mgr.__enter__()
+                self.span._start_timestamp = datetime(2024, 1, 1, microsecond=0)
+                self.span._end_timestamp = datetime(2024, 1, 1, microsecond=101000)
+                return self.span
+
+            def __exit__(self, type, value, traceback):
+                self.span._end_timestamp = None
+                self._ctx_mgr.__exit__(type, value, traceback)
+
+        with mock.patch(
+            "bugtracking.integrations.sqlalchemy.record_sql_queries",
+            fake_record_sql_queries,
+        ):
+            assert session.query(Person).first() == bob
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    for span in spans:
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "db" and span[
+            "name"
+        ].startswith("SELECT person"):
+            attributes = span["attributes"]
+
+            assert ATTRIBUTE.CODE_LINE_NUMBER in attributes
+            assert ATTRIBUTE.CODE_NAMESPACE in attributes
+            assert ATTRIBUTE.CODE_FILE_PATH in attributes
+            assert ATTRIBUTE.CODE_FUNCTION in attributes
+
+            assert type(attributes.get(ATTRIBUTE.CODE_LINE_NUMBER)) == int
+            assert attributes.get(ATTRIBUTE.CODE_LINE_NUMBER) > 0
+            assert (
+                attributes.get(ATTRIBUTE.CODE_NAMESPACE)
+                == "tests.integrations.sqlalchemy.test_sqlalchemy"
+            )
+            assert attributes.get(ATTRIBUTE.CODE_FILE_PATH).endswith(
+                "tests/integrations/sqlalchemy/test_sqlalchemy.py"
+            )
+
+            is_relative_path = attributes.get(ATTRIBUTE.CODE_FILE_PATH)[0] != os.sep
+            assert is_relative_path
+
+            assert (
+                attributes.get(ATTRIBUTE.CODE_FUNCTION)
+                == "test_query_source_if_duration_over_threshold"
+            )
+            break
+    else:
+        raise AssertionError("No db span found")
+
+
+def test_span_origin(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        traces_sample_rate=1.0,
+    )
+
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}
+    )
+    items = capture_items("span")
+    with bugtracking.start_span(name="custom parent"):
+        with engine.connect() as con:
+            con.execute(text("SELECT 0"))
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+
+    assert spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.db.sqlalchemy"
+    assert spans[1]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "manual"
+
+
+def test_ignore_spans_db_attributes(sentry_init, capture_items, tmp_path):
+    sentry_init(
+        integrations=[SqlalchemyIntegration()],
+        traces_sample_rate=1.0,
+        ignore_spans=[{"attributes": {"db.namespace": ":memory:"}}],
+    )
+
+    ignored_engine = create_engine("sqlite:///:memory:")
+    db_path = str(tmp_path / "test.db")
+    kept_engine = create_engine(f"sqlite:///{db_path}")
+
+    items = capture_items("span")
+    with bugtracking.start_span(name="custom parent"):
+        with ignored_engine.connect() as con:
+            con.execute(text("SELECT 0"))
+        with kept_engine.connect() as con:
+            con.execute(text("SELECT 1"))
+
+    bugtracking.flush()
+
+    db_spans = [
+        item.payload
+        for item in items
+        if item.payload["attributes"].get("sentry.op") == "db"
+    ]
+    assert len(db_spans) == 1
+    assert db_spans[0]["name"] == "SELECT 1"
+    assert db_spans[0]["attributes"]["db.namespace"] == db_path

@@ -1,0 +1,241 @@
+import sys
+from concurrent import futures
+from threading import Thread
+
+import pytest
+
+import bugtracking
+from bugtracking import capture_message
+from bugtracking.integrations.threading import ThreadingIntegration
+
+original_start = Thread.start
+original_run = Thread.run
+
+
+@pytest.mark.filterwarnings("ignore:.*:pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("integrations", [[ThreadingIntegration()], []])
+def test_handles_exceptions(sentry_init, capture_events, integrations):
+    sentry_init(default_integrations=False, integrations=integrations)
+    events = capture_events()
+
+    def crash():
+        1 / 0
+
+    t = Thread(target=crash)
+    t.start()
+    t.join()
+
+    if integrations:
+        (event,) = events
+
+        (exception,) = event["exception"]["values"]
+        assert exception["type"] == "ZeroDivisionError"
+        assert exception["mechanism"]["type"] == "threading"
+        assert not exception["mechanism"]["handled"]
+    else:
+        assert not events
+
+
+@pytest.mark.filterwarnings("ignore:.*:pytest.PytestUnhandledThreadExceptionWarning")
+def test_double_patching(sentry_init, capture_events):
+    sentry_init(default_integrations=False, integrations=[ThreadingIntegration()])
+    events = capture_events()
+
+    # XXX: Workaround for race condition in the py library's magic import
+    # system (py is a dependency of pytest)
+    capture_message("hi")
+    del events[:]
+
+    class MyThread(Thread):
+        def run(self):
+            1 / 0
+
+    ts = []
+    for _ in range(10):
+        t = MyThread()
+        t.start()
+        ts.append(t)
+
+    for t in ts:
+        t.join()
+
+    assert len(events) == 10
+    for event in events:
+        (exception,) = event["exception"]["values"]
+        assert exception["type"] == "ZeroDivisionError"
+
+
+def test_wrapper_attributes(sentry_init):
+    sentry_init(default_integrations=False, integrations=[ThreadingIntegration()])
+
+    def target():
+        assert t.run.__name__ == "run"
+        assert t.run.__qualname__ == original_run.__qualname__
+
+    t = Thread(target=target)
+    t.start()
+    t.join()
+
+    assert Thread.start.__name__ == "start"
+    assert Thread.start.__qualname__ == original_start.__qualname__
+    assert t.start.__name__ == "start"
+    assert t.start.__qualname__ == original_start.__qualname__
+
+    assert Thread.run.__name__ == "run"
+    assert Thread.run.__qualname__ == original_run.__qualname__
+    assert t.run.__name__ == "run"
+    assert t.run.__qualname__ == original_run.__qualname__
+
+
+@pytest.mark.parametrize(
+    "propagate_scope",
+    (True, False),
+    ids=["propagate_scope=True", "propagate_scope=False"],
+)
+def test_scope_data_not_leaked_in_threads(sentry_init, propagate_scope):
+    sentry_init(
+        integrations=[ThreadingIntegration(propagate_scope=propagate_scope)],
+    )
+
+    bugtracking.set_tag("initial_tag", "initial_value")
+    initial_iso_scope = bugtracking.get_isolation_scope()
+
+    def do_some_work():
+        # check if we have the initial scope data propagated into the thread
+        if propagate_scope:
+            assert bugtracking.get_isolation_scope()._tags == {
+                "initial_tag": "initial_value"
+            }
+        else:
+            assert bugtracking.get_isolation_scope()._tags == {}
+
+        # change data in isolation scope in thread
+        bugtracking.set_tag("thread_tag", "thread_value")
+
+    t = Thread(target=do_some_work)
+    t.start()
+    t.join()
+
+    # check if the initial scope data is not modified by the started thread
+    assert initial_iso_scope._tags == {"initial_tag": "initial_value"}, (
+        "The isolation scope in the main thread should not be modified by the started thread."
+    )
+
+
+@pytest.mark.parametrize(
+    "propagate_scope",
+    (True, False),
+    ids=["propagate_scope=True", "propagate_scope=False"],
+)
+def test_spans_from_multiple_threads(sentry_init, capture_items, propagate_scope):
+    sentry_init(
+        traces_sample_rate=1.0,
+        integrations=[ThreadingIntegration(propagate_scope=propagate_scope)],
+    )
+    items = capture_items("span")
+
+    def do_some_work(number):
+        with bugtracking.start_span(name=f"inner-run-{number}") as span:
+            inner_run_spans[number] = span
+
+    threads = []
+    outer_submit_spans = {}
+    inner_run_spans = {}
+
+    with bugtracking.start_span(name="outer-seg", parent_span=None) as outer:
+        for number in range(5):
+            with bugtracking.start_span(name=f"outer-submit-{number}") as span:
+                t = Thread(target=do_some_work, args=(number,))
+                t.start()
+                threads.append(t)
+                outer_submit_spans[number] = span
+
+        for t in threads:
+            t.join()
+
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+    assert len(spans) == 11
+
+    for span in spans:
+        if span["name"] == "outer-seg":
+            assert span["is_segment"] is True
+            assert "parent_span_id" not in span
+
+        if span["name"].startswith("outer-submit-"):
+            assert span["is_segment"] is False
+            assert span["parent_span_id"] == outer.span_id
+
+    # Free-threaded builds set thread_inherit_context to True, otherwise thread_inherit_context is False
+    if propagate_scope or getattr(sys.flags, "thread_inherit_context", None):
+        for span in spans:
+            if span["name"].startswith("inner-run-"):
+                num = int(span["name"][-1])
+                assert span["is_segment"] is False
+                assert span["parent_span_id"] == outer_submit_spans[num].span_id
+
+    elif not propagate_scope:
+        for span in spans:
+            if span["name"].startswith("inner-run-"):
+                num = int(span["name"][-1])
+                assert span["is_segment"] is True
+                assert "parent_span_id" not in span
+
+
+@pytest.mark.parametrize(
+    "propagate_scope",
+    (True, False),
+    ids=["propagate_scope=True", "propagate_scope=False"],
+)
+def test_spans_from_threadpool(sentry_init, capture_items, propagate_scope):
+    sentry_init(
+        traces_sample_rate=1.0,
+        integrations=[ThreadingIntegration(propagate_scope=propagate_scope)],
+    )
+    items = capture_items()
+
+    def do_some_work(number):
+        with bugtracking.start_span(name=f"inner-run-{number}") as span:
+            inner_run_spans[number] = span
+
+    outer_submit_spans = {}
+    inner_run_spans = {}
+
+    with bugtracking.start_span(name="outer-seg") as outer:
+        with futures.ThreadPoolExecutor(max_workers=1) as executor:
+            for number in range(5):
+                with bugtracking.start_span(name=f"outer-submit-{number}") as span:
+                    outer_submit_spans[number] = span
+                    future = executor.submit(do_some_work, number)
+                    future.result()
+
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+    assert len(spans) == 11
+
+    # Free-threaded builds set thread_inherit_context to True, otherwise thread_inherit_context is False
+    for span in spans:
+        if span["name"] == "outer-seg":
+            assert span["is_segment"] is True
+            assert "parent_span_id" not in span
+
+        if span["name"].startswith("outer-submit-"):
+            assert span["is_segment"] is False
+            assert span["parent_span_id"] == outer.span_id
+
+    # Free-threaded builds set thread_inherit_context to True, otherwise thread_inherit_context is False
+    if propagate_scope or getattr(sys.flags, "thread_inherit_context", None):
+        for span in spans:
+            if span["name"].startswith("inner-run-"):
+                num = int(span["name"][-1])
+                assert span["is_segment"] is False
+                assert span["parent_span_id"] == outer_submit_spans[num].span_id
+
+    elif not propagate_scope:
+        for span in spans:
+            if span["name"].startswith("inner-run-"):
+                num = int(span["name"][-1])
+                assert span["is_segment"] is True
+                assert "parent_span_id" not in span

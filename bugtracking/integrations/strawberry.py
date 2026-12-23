@@ -1,0 +1,420 @@
+import functools
+from inspect import isawaitable
+
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+from bugtracking.consts import OP
+from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
+from bugtracking.integrations.logging import ignore_logger_for_events
+from bugtracking.traces import SegmentNameSource
+from bugtracking.utils import (
+    capture_internal_exceptions,
+    ensure_integration_enabled,
+    event_from_exception,
+    logger,
+    package_version,
+)
+
+try:
+    from strawberry import Schema
+    from strawberry.extensions import SchemaExtension
+    from strawberry.extensions.tracing.utils import (
+        should_skip_tracing as strawberry_should_skip_tracing,
+    )
+    from strawberry.http import async_base_view, sync_base_view
+except ImportError:
+    raise DidNotEnable("strawberry-graphql is not installed or incompatible")
+
+try:
+    from strawberry.extensions.tracing import (
+        SentryTracingExtension as StrawberrySentryAsyncExtension,
+    )
+    from strawberry.extensions.tracing import (
+        SentryTracingExtensionSync as StrawberrySentrySyncExtension,
+    )
+except ImportError:
+    StrawberrySentryAsyncExtension = None
+    StrawberrySentrySyncExtension = None
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Any, Callable, Generator, List, Optional
+
+    from graphql import GraphQLError, GraphQLResolveInfo
+    from strawberry.http import GraphQLHTTPResponse
+    from strawberry.types import ExecutionContext
+
+    from bugtracking._types import Event, EventProcessor
+
+
+ignore_logger_for_events("strawberry.execution")
+
+
+class StrawberryIntegration(Integration):
+    identifier = "strawberry"
+    origin = f"auto.graphql.{identifier}"
+
+    def __init__(self, async_execution: "Optional[bool]" = None) -> None:
+        if async_execution not in (None, False, True):
+            raise ValueError(
+                'Invalid value for async_execution: "{}" (must be bool)'.format(
+                    async_execution
+                )
+            )
+        self.async_execution = async_execution
+
+    @staticmethod
+    def setup_once() -> None:
+        version = package_version("strawberry-graphql")
+        _check_minimum_version(StrawberryIntegration, version, "strawberry-graphql")
+
+        _patch_schema_init()
+        _patch_views()
+
+
+def _patch_schema_init() -> None:
+    old_schema_init = Schema.__init__
+
+    @functools.wraps(old_schema_init)
+    def _sentry_patched_schema_init(
+        self: "Schema", *args: "Any", **kwargs: "Any"
+    ) -> None:
+        integration = bugtracking.get_client().get_integration(StrawberryIntegration)
+        if integration is None:
+            return old_schema_init(self, *args, **kwargs)
+
+        extensions = kwargs.get("extensions") or []
+
+        should_use_async_extension: "Optional[bool]" = None
+        if integration.async_execution is not None:
+            should_use_async_extension = integration.async_execution
+        else:
+            # try to figure it out ourselves
+            should_use_async_extension = _guess_if_using_async(extensions)
+
+            if should_use_async_extension is None:
+                logger.warning(
+                    "Assuming strawberry is running sync. If not, initialize the integration as StrawberryIntegration(async_execution=True).",
+                )
+                should_use_async_extension = False
+
+        # remove the built in strawberry sentry extension, if present
+        extensions = [
+            extension
+            for extension in extensions
+            if extension
+            not in (StrawberrySentryAsyncExtension, StrawberrySentrySyncExtension)
+        ]
+
+        # add our extension
+        extensions = [
+            SentryAsyncExtension if should_use_async_extension else SentrySyncExtension
+        ] + extensions
+
+        kwargs["extensions"] = extensions
+
+        return old_schema_init(self, *args, **kwargs)
+
+    Schema.__init__ = _sentry_patched_schema_init  # type: ignore[method-assign]
+
+
+class SentryAsyncExtension(SchemaExtension):
+    def __init__(
+        self: "Any",
+        *,
+        execution_context: "Optional[ExecutionContext]" = None,
+    ) -> None:
+        if execution_context:
+            self.execution_context = execution_context
+
+    def on_operation(self) -> "Generator[None, None, None]":
+        operation_name = self.execution_context.operation_name
+
+        operation_type = "query"
+        op = OP.GRAPHQL_QUERY
+
+        if self.execution_context.query is None:
+            self.execution_context.query = ""
+
+        if self.execution_context.query.strip().startswith("mutation"):
+            operation_type = "mutation"
+            op = OP.GRAPHQL_MUTATION
+        elif self.execution_context.query.strip().startswith("subscription"):
+            operation_type = "subscription"
+            op = OP.GRAPHQL_SUBSCRIPTION
+
+        description = operation_type
+        if operation_name:
+            description += " {}".format(operation_name)
+
+        bugtracking.add_breadcrumb(
+            category="graphql.operation",
+            data={
+                "operation_name": operation_name,
+                "operation_type": operation_type,
+            },
+        )
+
+        scope = bugtracking.get_isolation_scope()
+        event_processor = _make_request_event_processor(self.execution_context)
+        scope.add_event_processor(event_processor)
+
+        client = bugtracking.get_client()
+
+        if bugtracking.get_current_span() is None:
+            yield
+            return
+
+        additional_attributes: "dict[str, Any]" = {}
+        if client.options["data_collection"]["graphql"]["document"]:
+            additional_attributes[ATTRIBUTE.GRAPHQL_DOCUMENT] = (
+                self.execution_context.query
+            )
+
+        if operation_name:
+            additional_attributes[ATTRIBUTE.GRAPHQL_OPERATION_NAME] = operation_name
+
+        graphql_span = bugtracking.start_span(
+            name=description,
+            attributes={
+                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
+                ATTRIBUTE.SENTRY_OP: op,
+                ATTRIBUTE.GRAPHQL_OPERATION_TYPE: operation_type,
+                **additional_attributes,
+            },
+        )
+
+        yield
+
+        if self.execution_context.operation_name:
+            segment = graphql_span._segment
+            segment.set_attribute(
+                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE, SegmentNameSource.COMPONENT
+            )
+            segment.set_attribute(ATTRIBUTE.SENTRY_OP, op)
+            segment.name = self.execution_context.operation_name
+
+        graphql_span.end()
+
+    def on_validate(self) -> "Generator[None, None, None]":
+        if bugtracking.get_current_span() is None:
+            yield
+            return
+
+        validation_span = bugtracking.start_span(
+            name="validation",
+            attributes={
+                ATTRIBUTE.SENTRY_OP: OP.GRAPHQL_VALIDATE,
+                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
+            },
+        )
+
+        # If an exception is raised during validation, we still need to close the span
+        try:
+            yield
+        finally:
+            validation_span.end()
+
+    def on_parse(self) -> "Generator[None, None, None]":
+        if bugtracking.get_current_span() is None:
+            yield
+            return
+
+        parsing_span = bugtracking.start_span(
+            name="parsing",
+            attributes={
+                ATTRIBUTE.SENTRY_OP: OP.GRAPHQL_PARSE,
+                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
+            },
+        )
+
+        # If an exception is raised during parsing, we still need to close the span
+        try:
+            yield
+        finally:
+            parsing_span.end()
+
+    def should_skip_tracing(
+        self,
+        _next: "Callable[[Any, GraphQLResolveInfo[Any], Any, Any], Any]",
+        info: "GraphQLResolveInfo[Any]",
+    ) -> bool:
+        return strawberry_should_skip_tracing(_next, info)
+
+    async def _resolve(
+        self,
+        _next: "Callable[[Any, GraphQLResolveInfo[Any], Any, Any], Any]",
+        root: "Any",
+        info: "GraphQLResolveInfo[Any]",
+        *args: str,
+        **kwargs: "Any",
+    ) -> "Any":
+        result = _next(root, info, *args, **kwargs)
+
+        if isawaitable(result):
+            result = await result
+
+        return result
+
+    async def resolve(
+        self,
+        _next: "Callable[[Any, GraphQLResolveInfo[Any], Any, Any], Any]",
+        root: "Any",
+        info: "GraphQLResolveInfo[Any]",
+        *args: str,
+        **kwargs: "Any",
+    ) -> "Any":
+        if self.should_skip_tracing(_next, info):
+            return await self._resolve(_next, root, info, *args, **kwargs)
+
+        field_path = "{}.{}".format(info.parent_type, info.field_name)
+
+        if bugtracking.get_current_span() is None:
+            return await self._resolve(_next, root, info, *args, **kwargs)
+
+        with bugtracking.start_span(
+            name=f"resolving {field_path}",
+            attributes={
+                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
+                ATTRIBUTE.SENTRY_OP: OP.GRAPHQL_RESOLVE,
+            },
+        ):
+            return await self._resolve(_next, root, info, *args, **kwargs)
+
+
+class SentrySyncExtension(SentryAsyncExtension):
+    def resolve(
+        self,
+        _next: "Callable[[Any, Any, Any, Any], Any]",
+        root: "Any",
+        info: "GraphQLResolveInfo[Any]",
+        *args: str,
+        **kwargs: "Any",
+    ) -> "Any":
+        if self.should_skip_tracing(_next, info):
+            return _next(root, info, *args, **kwargs)
+
+        field_path = "{}.{}".format(info.parent_type, info.field_name)
+
+        if bugtracking.get_current_span() is None:
+            return _next(root, info, *args, **kwargs)
+
+        with bugtracking.start_span(
+            name=f"resolving {field_path}",
+            attributes={
+                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
+                ATTRIBUTE.SENTRY_OP: OP.GRAPHQL_RESOLVE,
+            },
+        ):
+            return _next(root, info, *args, **kwargs)
+
+
+def _patch_views() -> None:
+    old_async_view_handle_errors = async_base_view.AsyncBaseHTTPView._handle_errors
+    old_sync_view_handle_errors = sync_base_view.SyncBaseHTTPView._handle_errors
+
+    def _sentry_patched_async_view_handle_errors(
+        self: "Any", errors: "List[GraphQLError]", response_data: "GraphQLHTTPResponse"
+    ) -> None:
+        old_async_view_handle_errors(self, errors, response_data)
+        _sentry_patched_handle_errors(self, errors, response_data)
+
+    def _sentry_patched_sync_view_handle_errors(
+        self: "Any", errors: "List[GraphQLError]", response_data: "GraphQLHTTPResponse"
+    ) -> None:
+        old_sync_view_handle_errors(self, errors, response_data)
+        _sentry_patched_handle_errors(self, errors, response_data)
+
+    @ensure_integration_enabled(StrawberryIntegration)
+    def _sentry_patched_handle_errors(
+        self: "Any", errors: "List[GraphQLError]", response_data: "GraphQLHTTPResponse"
+    ) -> None:
+        if not errors:
+            return
+
+        scope = bugtracking.get_isolation_scope()
+        event_processor = _make_response_event_processor(response_data)
+        scope.add_event_processor(event_processor)
+
+        with capture_internal_exceptions():
+            for error in errors:
+                event, hint = event_from_exception(
+                    error,
+                    mechanism={
+                        "type": StrawberryIntegration.identifier,
+                        "handled": False,
+                    },
+                )
+                bugtracking.capture_event(event, hint=hint)
+
+    async_base_view.AsyncBaseHTTPView._handle_errors = (  # type: ignore[method-assign]
+        _sentry_patched_async_view_handle_errors
+    )
+    sync_base_view.SyncBaseHTTPView._handle_errors = (  # type: ignore[method-assign]
+        _sentry_patched_sync_view_handle_errors
+    )
+
+
+def _make_request_event_processor(
+    execution_context: "ExecutionContext",
+) -> "EventProcessor":
+    def inner(event: "Event", hint: "dict[str, Any]") -> "Event":
+        client_options = bugtracking.get_client().options
+        with capture_internal_exceptions():
+            request_data = event.setdefault("request", {})
+            if client_options["data_collection"]["graphql"]["document"]:
+                request_data["api_target"] = "graphql"
+
+            if not request_data.get("data"):
+                execution_context_data: "dict[str, Any]" = (
+                    {"query": execution_context.query}
+                    if client_options["data_collection"]["graphql"]["document"]
+                    else {}
+                )
+
+                if (
+                    client_options["data_collection"]["graphql"]["variables"]
+                    and execution_context.variables
+                ):
+                    execution_context_data["variables"] = execution_context.variables
+
+                if execution_context.operation_name:
+                    execution_context_data["operationName"] = (
+                        execution_context.operation_name
+                    )
+
+                request_data["data"] = execution_context_data
+
+        return event
+
+    return inner
+
+
+def _make_response_event_processor(
+    response_data: "GraphQLHTTPResponse",
+) -> "EventProcessor":
+    def inner(event: "Event", hint: "dict[str, Any]") -> "Event":
+        client_options = bugtracking.get_client().options
+        with capture_internal_exceptions():
+            collect_response = (
+                "outgoing_response" in client_options["data_collection"]["http_bodies"]
+            )
+
+            if collect_response:
+                contexts = event.setdefault("contexts", {})
+                contexts["response"] = {"data": response_data}
+
+        return event
+
+    return inner
+
+
+def _guess_if_using_async(extensions: "List[SchemaExtension]") -> "Optional[bool]":
+    if StrawberrySentryAsyncExtension in extensions:
+        return True
+    elif StrawberrySentrySyncExtension in extensions:
+        return False
+
+    return None

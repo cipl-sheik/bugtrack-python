@@ -1,0 +1,1074 @@
+import datetime
+import os
+import socket
+import time
+from http.client import CannotSendRequest, HTTPConnection, HTTPSConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socket import SocketIO
+from threading import Thread
+from unittest import mock
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+import pytest
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+from bugtracking import capture_message
+from bugtracking.consts import MATCH_ALL, SPANDATA
+from bugtracking.integrations.stdlib import StdlibIntegration
+from tests.conftest import ApproxDict, create_mock_http_server, get_free_port
+
+PORT = create_mock_http_server()
+
+
+class MockProxyRequestHandler(BaseHTTPRequestHandler):
+    def do_CONNECT(self):
+        self.send_response(200, "Connection Established")
+        self.end_headers()
+
+        self.rfile.readline()
+
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        self.wfile.write(response)
+        self.wfile.flush()
+
+
+def create_mock_proxy_server():
+    proxy_port = get_free_port()
+    proxy_server = HTTPServer(("localhost", proxy_port), MockProxyRequestHandler)
+    proxy_thread = Thread(target=proxy_server.serve_forever)
+    proxy_thread.daemon = True
+    proxy_thread.start()
+    return proxy_port
+
+
+PROXY_PORT = create_mock_proxy_server()
+
+CHUNK_DELAY = 0.1
+NUM_CHUNKS = 3
+
+
+class ChunkedResponseHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for _ in range(NUM_CHUNKS):
+            chunk = b"x" * 100
+            self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.flush()
+            time.sleep(CHUNK_DELAY)
+        self.wfile.write(b"0\r\n\r\n")
+
+    def log_message(self, *args):
+        pass
+
+
+def create_chunked_server():
+    port = get_free_port()
+    server = HTTPServer(("localhost", port), ChunkedResponseHandler)
+    thread = Thread(target=server.serve_forever)
+    thread.daemon = True
+    thread.start()
+    return port
+
+
+CHUNKED_PORT = create_chunked_server()
+
+
+def test_crumb_capture(sentry_init, capture_events):
+    sentry_init(
+        integrations=[StdlibIntegration()],
+    )
+    events = capture_events()
+
+    url = "http://localhost:{}/some/random/url".format(PORT)
+    urlopen(url)
+
+    capture_message("Testing!")
+
+    (event,) = events
+    (crumb,) = event["breadcrumbs"]["values"]
+
+    assert crumb["type"] == "http"
+    assert crumb["category"] == "httplib"
+    assert crumb["data"] == ApproxDict(
+        {
+            SPANDATA.URL_FULL: url,
+            SPANDATA.HTTP_REQUEST_METHOD: "GET",
+            SPANDATA.HTTP_STATUS_CODE: 200,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "status_code,level",
+    [
+        (200, None),
+        (301, None),
+        (403, "warning"),
+        (405, "warning"),
+        (500, "error"),
+    ],
+)
+def test_crumb_capture_client_error(sentry_init, capture_events, status_code, level):
+    sentry_init(
+        integrations=[StdlibIntegration()],
+    )
+    events = capture_events()
+
+    url = f"http://localhost:{PORT}/status/{status_code}"
+    try:
+        urlopen(url)
+    except HTTPError:
+        pass
+
+    capture_message("Testing!")
+
+    (event,) = events
+    (crumb,) = event["breadcrumbs"]["values"]
+
+    assert crumb["type"] == "http"
+    assert crumb["category"] == "httplib"
+
+    if level is None:
+        assert "level" not in crumb
+    else:
+        assert crumb["level"] == level
+
+    assert crumb["data"] == ApproxDict(
+        {
+            SPANDATA.URL_FULL: url,
+            SPANDATA.HTTP_REQUEST_METHOD: "GET",
+            SPANDATA.HTTP_STATUS_CODE: status_code,
+        }
+    )
+
+
+def test_crumb_capture_hint(sentry_init, capture_events):
+    def before_breadcrumb(crumb, hint):
+        crumb["data"]["extra"] = "foo"
+        return crumb
+
+    sentry_init(
+        integrations=[StdlibIntegration()],
+        before_breadcrumb=before_breadcrumb,
+    )
+    events = capture_events()
+
+    url = "http://localhost:{}/some/random/url".format(PORT)
+    urlopen(url)
+
+    capture_message("Testing!")
+
+    (event,) = events
+    (crumb,) = event["breadcrumbs"]["values"]
+    assert crumb["type"] == "http"
+    assert crumb["category"] == "httplib"
+
+    assert crumb["data"] == ApproxDict(
+        {
+            SPANDATA.URL_FULL: url,
+            SPANDATA.HTTP_REQUEST_METHOD: "GET",
+            SPANDATA.HTTP_STATUS_CODE: 200,
+            "extra": "foo",
+        }
+    )
+
+
+def test_empty_realurl(
+    sentry_init,
+):
+    """
+    Ensure that after using bugtracking.init you can putrequest a
+    None url.
+    """
+
+    sentry_init(dsn="")
+    HTTPConnection("localhost", port=PORT).putrequest("POST", None)
+
+
+def test_httplib_misuse(sentry_init, capture_events, request):
+    """HTTPConnection.getresponse must be called after every call to
+    HTTPConnection.request. However, if somebody does not abide by
+    this contract, we still should handle this gracefully and not
+    send mixed breadcrumbs.
+
+    Test whether our breadcrumbs are coherent when somebody uses HTTPConnection
+    wrongly.
+    """
+
+    sentry_init()
+    events = capture_events()
+
+    conn = HTTPConnection("localhost", PORT)
+
+    # make sure we release the resource, even if the test fails
+    request.addfinalizer(conn.close)
+
+    conn.request("GET", "/200")
+
+    with pytest.raises(CannotSendRequest):
+        # This raises an exception, because we didn't call `getresponse` for
+        # the previous request yet.
+        #
+        # This call should not affect our breadcrumb.
+        conn.request("POST", "/200")
+
+    response = conn.getresponse()
+    assert response._method == "GET"
+
+    capture_message("Testing!")
+
+    (event,) = events
+    (crumb,) = event["breadcrumbs"]["values"]
+
+    assert crumb["type"] == "http"
+    assert crumb["category"] == "httplib"
+    assert crumb["data"] == ApproxDict(
+        {
+            SPANDATA.URL_FULL: "http://localhost:{}/200".format(PORT),
+            SPANDATA.HTTP_REQUEST_METHOD: "GET",
+            SPANDATA.HTTP_STATUS_CODE: 200,
+        }
+    )
+
+
+def test_outgoing_trace_headers(sentry_init, capture_items):
+    sentry_init(
+        traces_sample_rate=1.0,
+    )
+
+    already_patched_getresponse = HTTPSConnection.getresponse
+    request_headers = {}
+
+    class HTTPSConnectionRecordingRequestHeaders(HTTPSConnection):
+        def send(self, *args, **kwargs) -> None:
+            request_str = args[0]
+            for line in request_str.decode("utf-8").split("\r\n")[1:]:
+                if line:
+                    key, val = line.split(": ")
+                    request_headers[key] = val
+
+            server_sock, client_sock = socket.socketpair()
+            server_sock.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            server_sock.close()
+            self.sock = client_sock
+
+        def getresponse(self, *args, **kwargs):
+            return already_patched_getresponse(self, *args, **kwargs)
+
+    headers = {
+        "sentry-trace": "771a43a4192642f0b136d5159a501700-1234567890abcdef-1",
+        "baggage": (
+            "other-vendor-value-1=foo;bar;baz,"
+            "sentry-trace_id=771a43a4192642f0b136d5159a501700,"
+            "sentry-public_key=49d0f7386ad645858ae85020e393bef3,"
+            "sentry-sample_rate=0.01337,"
+            "sentry-user_id=Am%C3%A9lie,"
+            "sentry-sample_rand=0.000005,"
+            "sentry-sampled=true,"
+            "other-vendor-value-2=foo;bar;"
+        ),
+    }
+    items = capture_items("span")
+    bugtracking.continue_trace(headers)
+
+    with bugtracking.start_span(
+        name="/interactions/other-dogs/new-dog",
+        attributes={
+            ATTRIBUTE.SENTRY_OP: "greeting.sniff",
+        },
+    ):
+        connection = HTTPSConnectionRecordingRequestHeaders("localhost", port=PORT)
+        connection.request("GET", "/top-chasers")
+        connection.getresponse()
+
+    bugtracking.flush()
+    request_span = next(item.payload for item in items)
+    expected_sentry_trace = "{trace_id}-{parent_span_id}-{sampled}".format(
+        trace_id=request_span["trace_id"],
+        parent_span_id=request_span["span_id"],
+        sampled=1,
+    )
+
+    expected_outgoing_baggage = (
+        "sentry-trace_id=771a43a4192642f0b136d5159a501700,"
+        "sentry-public_key=49d0f7386ad645858ae85020e393bef3,"
+        "sentry-sample_rate=0.01337,"
+        "sentry-user_id=Am%C3%A9lie,"
+        "sentry-sample_rand=0.000005,"
+        "sentry-sampled=true"
+    )
+
+    assert request_headers["sentry-trace"] == expected_sentry_trace
+    assert request_headers["baggage"] == expected_outgoing_baggage
+
+
+def test_outgoing_trace_headers_head_sdk(sentry_init, capture_items):
+    sentry_init(
+        traces_sample_rate=0.5,
+        release="foo",
+    )
+
+    already_patched_getresponse = HTTPSConnection.getresponse
+    request_headers = {}
+
+    class HTTPSConnectionRecordingRequestHeaders(HTTPSConnection):
+        def send(self, *args, **kwargs) -> None:
+            request_str = args[0]
+            for line in request_str.decode("utf-8").split("\r\n")[1:]:
+                if line:
+                    key, val = line.split(": ")
+                    request_headers[key] = val
+
+            server_sock, client_sock = socket.socketpair()
+            server_sock.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            server_sock.close()
+            self.sock = client_sock
+
+        def getresponse(self, *args, **kwargs):
+            return already_patched_getresponse(self, *args, **kwargs)
+
+    items = capture_items("span")
+
+    bugtracking.continue_trace({})
+
+    with mock.patch("bugtracking.tracing_utils.Random.randrange", return_value=250000):
+        with bugtracking.start_span(name="Head SDK tx"):
+            connection = HTTPSConnectionRecordingRequestHeaders("localhost", port=PORT)
+            connection.request("GET", "/top-chasers")
+            connection.getresponse()
+
+    bugtracking.flush()
+    request_span = next(item.payload for item in items)
+    expected_sentry_trace = "{trace_id}-{parent_span_id}-{sampled}".format(
+        trace_id=request_span["trace_id"],
+        parent_span_id=request_span["span_id"],
+        sampled=1,
+    )
+
+    expected_outgoing_baggage = (
+        "sentry-trace_id=%s,"
+        "sentry-sample_rand=0.250000,"
+        "sentry-environment=production,"
+        "sentry-release=foo,"
+        "sentry-transaction=Head%%20SDK%%20tx,"
+        "sentry-sample_rate=0.5,"
+        "sentry-sampled=true"
+    ) % request_span["trace_id"]
+
+    assert request_headers["sentry-trace"] == expected_sentry_trace
+    assert request_headers["baggage"] == expected_outgoing_baggage
+
+
+def test_outgoing_trace_headers_no_current_span(sentry_init):
+    """
+    With span streaming enabled and no active span, trace propagation headers
+    should still be attached to outgoing requests, propagated from the scope's
+    propagation context.
+    """
+    sentry_init(
+        traces_sample_rate=1.0,
+    )
+
+    already_patched_getresponse = HTTPSConnection.getresponse
+    request_headers = {}
+
+    class HTTPSConnectionRecordingRequestHeaders(HTTPSConnection):
+        def send(self, *args, **kwargs) -> None:
+            request_str = args[0]
+            for line in request_str.decode("utf-8").split("\r\n")[1:]:
+                if line:
+                    key, val = line.split(": ")
+                    request_headers[key] = val
+
+            server_sock, client_sock = socket.socketpair()
+            server_sock.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            server_sock.close()
+            self.sock = client_sock
+
+        def getresponse(self, *args, **kwargs):
+            return already_patched_getresponse(self, *args, **kwargs)
+
+    headers = {
+        "sentry-trace": "771a43a4192642f0b136d5159a501700-1234567890abcdef-1",
+        "baggage": (
+            "sentry-trace_id=771a43a4192642f0b136d5159a501700,"
+            "sentry-public_key=49d0f7386ad645858ae85020e393bef3,"
+            "sentry-sample_rate=0.01337,"
+            "sentry-sample_rand=0.000005,"
+            "sentry-sampled=true"
+        ),
+    }
+
+    # Seed the scope's propagation context, but do NOT start a span.
+    bugtracking.continue_trace(headers)
+    assert bugtracking.get_current_span() is None
+
+    connection = HTTPSConnectionRecordingRequestHeaders("localhost", port=PORT)
+    connection.request("GET", "/top-chasers")
+    connection.getresponse()
+
+    # Trace is still propagated, carrying the trace_id from the propagation
+    # context. The span id segment is generated for the propagation context
+    # (there is no active span), so we assert the stable trace_id prefix.
+    assert request_headers["sentry-trace"].startswith(
+        "771a43a4192642f0b136d5159a501700-"
+    )
+
+    # The outgoing baggage is fully deterministic: it is the frozen incoming
+    # baggage from the propagation context.
+    expected_outgoing_baggage = (
+        "sentry-trace_id=771a43a4192642f0b136d5159a501700,"
+        "sentry-public_key=49d0f7386ad645858ae85020e393bef3,"
+        "sentry-sample_rate=0.01337,"
+        "sentry-sample_rand=0.000005,"
+        "sentry-sampled=true"
+    )
+    assert request_headers["baggage"] == expected_outgoing_baggage
+
+
+@pytest.mark.parametrize(
+    "trace_propagation_targets,host,path,trace_propagated",
+    [
+        [
+            [],
+            "example.com",
+            "/",
+            False,
+        ],
+        [
+            None,
+            "example.com",
+            "/",
+            False,
+        ],
+        [
+            [MATCH_ALL],
+            "example.com",
+            "/",
+            True,
+        ],
+        [
+            ["https://example.com/"],
+            "example.com",
+            "/",
+            True,
+        ],
+        [
+            ["https://example.com/"],
+            "example.com",
+            "",
+            False,
+        ],
+        [
+            ["https://example.com"],
+            "example.com",
+            "",
+            True,
+        ],
+        [
+            ["https://example.com", r"https?:\/\/[\w\-]+(\.[\w\-]+)+\.net"],
+            "example.net",
+            "",
+            False,
+        ],
+        [
+            ["https://example.com", r"https?:\/\/[\w\-]+(\.[\w\-]+)+\.net"],
+            "good.example.net",
+            "",
+            True,
+        ],
+        [
+            ["https://example.com", r"https?:\/\/[\w\-]+(\.[\w\-]+)+\.net"],
+            "good.example.net",
+            "/some/thing",
+            True,
+        ],
+    ],
+)
+def test_option_trace_propagation_targets(
+    sentry_init,
+    trace_propagation_targets,
+    host,
+    path,
+    trace_propagated,
+):
+    sentry_init(
+        trace_propagation_targets=trace_propagation_targets,
+        traces_sample_rate=1.0,
+    )
+
+    already_patched_getresponse = HTTPSConnection.getresponse
+
+    request_headers = {}
+
+    class HTTPSConnectionRecordingRequestHeaders(HTTPSConnection):
+        def send(self, *args, **kwargs) -> None:
+            request_str = args[0]
+            for line in request_str.decode("utf-8").split("\r\n")[1:]:
+                if line:
+                    key, val = line.split(": ")
+                    request_headers[key] = val
+
+            server_sock, client_sock = socket.socketpair()
+            server_sock.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            server_sock.close()
+            self.sock = client_sock
+
+        def getresponse(self, *args, **kwargs):
+            return already_patched_getresponse(self, *args, **kwargs)
+
+    headers = {
+        "baggage": (
+            "sentry-trace_id=771a43a4192642f0b136d5159a501700, "
+            "sentry-public_key=49d0f7386ad645858ae85020e393bef3, sentry-sample_rate=0.01337, "
+        )
+    }
+    bugtracking.continue_trace(headers)
+
+    with bugtracking.start_span(
+        name="/interactions/other-dogs/new-dog",
+        attributes={
+            ATTRIBUTE.SENTRY_OP: "greeting.sniff",
+        },
+    ):
+        connection = HTTPSConnectionRecordingRequestHeaders(host)
+        connection.request("GET", path)
+        connection.getresponse()
+
+    if trace_propagated:
+        assert "sentry-trace" in request_headers
+        assert "baggage" in request_headers
+    else:
+        assert "sentry-trace" not in request_headers
+        assert "baggage" not in request_headers
+
+
+def test_request_source_disabled(sentry_init, capture_items):
+    sentry_init(
+        traces_sample_rate=1.0,
+        enable_http_request_source=False,
+        http_request_source_threshold_ms=0,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        conn = HTTPConnection("localhost", port=PORT)
+        conn.request("GET", "/foo")
+        conn.getresponse()
+
+    bugtracking.flush()
+
+    span = next(item.payload for item in items)
+
+    assert span["name"].startswith("GET")
+
+    attributes = span["attributes"]
+
+    assert ATTRIBUTE.CODE_LINE_NUMBER not in attributes
+    assert ATTRIBUTE.CODE_NAMESPACE not in attributes
+    assert ATTRIBUTE.CODE_FILE_PATH not in attributes
+    assert ATTRIBUTE.CODE_FUNCTION not in attributes
+
+
+@pytest.mark.parametrize("enable_http_request_source", [None, True])
+def test_request_source_enabled(sentry_init, capture_items, enable_http_request_source):
+    kwargs = {}
+    if enable_http_request_source is not None:
+        kwargs["enable_http_request_source"] = enable_http_request_source
+
+    sentry_init(
+        traces_sample_rate=1.0,
+        http_request_source_threshold_ms=0,
+        **kwargs,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        conn = HTTPConnection("localhost", port=PORT)
+        conn.request("GET", "/foo")
+        conn.getresponse()
+
+    bugtracking.flush()
+    span = next(item.payload for item in items)
+    assert span["name"].startswith("GET")
+
+    attributes = span["attributes"]
+
+    assert ATTRIBUTE.CODE_LINE_NUMBER in attributes
+    assert ATTRIBUTE.CODE_NAMESPACE in attributes
+    assert ATTRIBUTE.CODE_FILE_PATH in attributes
+    assert ATTRIBUTE.CODE_FUNCTION in attributes
+
+
+def test_request_source(sentry_init, capture_items):
+    sentry_init(
+        traces_sample_rate=1.0,
+        enable_http_request_source=True,
+        http_request_source_threshold_ms=0,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        conn = HTTPConnection("localhost", port=PORT)
+        conn.request("GET", "/foo")
+        conn.getresponse()
+
+    bugtracking.flush()
+
+    span = next(item.payload for item in items)
+    assert span["name"].startswith("GET")
+
+    attributes = span["attributes"]
+
+    assert ATTRIBUTE.CODE_LINE_NUMBER in attributes
+    assert ATTRIBUTE.CODE_NAMESPACE in attributes
+    assert ATTRIBUTE.CODE_FILE_PATH in attributes
+    assert ATTRIBUTE.CODE_FUNCTION in attributes
+
+    assert type(attributes.get(ATTRIBUTE.CODE_LINE_NUMBER)) == int
+    assert attributes.get(ATTRIBUTE.CODE_LINE_NUMBER) > 0
+    assert (
+        attributes.get(ATTRIBUTE.CODE_NAMESPACE)
+        == "tests.integrations.stdlib.test_httplib"
+    )
+    assert attributes.get(ATTRIBUTE.CODE_FILE_PATH).endswith(
+        "tests/integrations/stdlib/test_httplib.py"
+    )
+
+    is_relative_path = attributes.get(ATTRIBUTE.CODE_FILE_PATH)[0] != os.sep
+    assert is_relative_path
+
+    assert attributes.get(ATTRIBUTE.CODE_FUNCTION) == "test_request_source"
+
+
+def test_request_source_with_module_in_search_path(sentry_init, capture_items):
+    """
+    Test that request source is relative to the path of the module it ran in
+    """
+    sentry_init(
+        traces_sample_rate=1.0,
+        enable_http_request_source=True,
+        http_request_source_threshold_ms=0,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        from httplib_helpers.helpers import get_request_with_connection
+
+        conn = HTTPConnection("localhost", port=PORT)
+        get_request_with_connection(conn, "/foo")
+
+    bugtracking.flush()
+
+    span = next(item.payload for item in items)
+    assert span["name"].startswith("GET")
+
+    attributes = span["attributes"]
+
+    assert ATTRIBUTE.CODE_LINE_NUMBER in attributes
+    assert ATTRIBUTE.CODE_NAMESPACE in attributes
+    assert ATTRIBUTE.CODE_FILE_PATH in attributes
+    assert ATTRIBUTE.CODE_FUNCTION in attributes
+
+    assert type(attributes.get(ATTRIBUTE.CODE_LINE_NUMBER)) == int
+    assert attributes.get(ATTRIBUTE.CODE_LINE_NUMBER) > 0
+    assert attributes.get(ATTRIBUTE.CODE_NAMESPACE) == "httplib_helpers.helpers"
+    assert attributes.get(ATTRIBUTE.CODE_FILE_PATH) == "httplib_helpers/helpers.py"
+
+    is_relative_path = attributes.get(ATTRIBUTE.CODE_FILE_PATH)[0] != os.sep
+    assert is_relative_path
+
+    assert attributes.get(ATTRIBUTE.CODE_FUNCTION) == "get_request_with_connection"
+
+
+def test_no_request_source_if_duration_too_short(sentry_init, capture_items):
+    sentry_init(
+        traces_sample_rate=1.0,
+        enable_http_request_source=True,
+        http_request_source_threshold_ms=100,
+    )
+
+    add_http_request_source = bugtracking.tracing_utils.add_http_request_source
+
+    def add_http_request_source_with_pinned_timestamps(span):
+        span._start_timestamp = datetime.datetime(2024, 1, 1, microsecond=0)
+        span._end_timestamp = datetime.datetime(2024, 1, 1, microsecond=99999)
+        result = add_http_request_source(span)
+        span._end_timestamp = None
+        return result
+
+    items = capture_items("span")
+    with mock.patch(
+        "bugtracking.integrations.stdlib.add_http_request_source",
+        add_http_request_source_with_pinned_timestamps,
+    ):
+        with bugtracking.start_span(name="foo"):
+            conn = HTTPConnection("localhost", port=PORT)
+            conn.request("GET", "/foo")
+            conn.getresponse()
+
+    bugtracking.flush()
+    span = next(item.payload for item in items)
+    assert span["name"].startswith("GET")
+
+    attributes = span["attributes"]
+
+    assert ATTRIBUTE.CODE_LINE_NUMBER not in attributes
+    assert ATTRIBUTE.CODE_NAMESPACE not in attributes
+    assert ATTRIBUTE.CODE_FILE_PATH not in attributes
+    assert ATTRIBUTE.CODE_FUNCTION not in attributes
+
+
+def test_request_source_if_duration_over_threshold(sentry_init, capture_items):
+    sentry_init(
+        traces_sample_rate=1.0,
+        enable_http_request_source=True,
+        http_request_source_threshold_ms=100,
+    )
+
+    add_http_request_source = bugtracking.tracing_utils.add_http_request_source
+
+    def add_http_request_source_with_pinned_timestamps(span):
+        span._start_timestamp = datetime.datetime(2024, 1, 1, microsecond=0)
+        span._end_timestamp = datetime.datetime(2024, 1, 1, microsecond=100001)
+        result = add_http_request_source(span)
+        span._end_timestamp = None
+        return result
+
+    items = capture_items("span")
+
+    with mock.patch(
+        "bugtracking.integrations.stdlib.add_http_request_source",
+        add_http_request_source_with_pinned_timestamps,
+    ):
+        with bugtracking.start_span(name="foo"):
+            conn = HTTPConnection("localhost", port=PORT)
+            conn.request("GET", "/foo")
+            conn.getresponse()
+
+    bugtracking.flush()
+
+    span = next(item.payload for item in items)
+    assert span["name"].startswith("GET")
+
+    attributes = span["attributes"]
+
+    assert ATTRIBUTE.CODE_LINE_NUMBER in attributes
+    assert ATTRIBUTE.CODE_NAMESPACE in attributes
+    assert ATTRIBUTE.CODE_FILE_PATH in attributes
+    assert ATTRIBUTE.CODE_FUNCTION in attributes
+
+    assert type(attributes.get(ATTRIBUTE.CODE_LINE_NUMBER)) == int
+    assert attributes.get(ATTRIBUTE.CODE_LINE_NUMBER) > 0
+    assert (
+        attributes.get(ATTRIBUTE.CODE_NAMESPACE)
+        == "tests.integrations.stdlib.test_httplib"
+    )
+    assert attributes.get(ATTRIBUTE.CODE_FILE_PATH).endswith(
+        "tests/integrations/stdlib/test_httplib.py"
+    )
+
+    is_relative_path = attributes.get(ATTRIBUTE.CODE_FILE_PATH)[0] != os.sep
+    assert is_relative_path
+
+    assert (
+        attributes.get(ATTRIBUTE.CODE_FUNCTION)
+        == "add_http_request_source_with_pinned_timestamps"
+    )
+
+
+def test_span_origin(sentry_init, capture_items):
+    sentry_init(
+        traces_sample_rate=1.0,
+        debug=True,
+    )
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        conn = HTTPConnection("localhost", port=PORT)
+        conn.request("GET", "/foo")
+        conn.getresponse()
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    assert spans[1]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "manual"
+
+    assert spans[0]["attributes"][ATTRIBUTE.SENTRY_OP] == "http.client"
+    assert spans[0]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.http.stdlib.httplib"
+
+
+def test_http_timeout(monkeypatch, sentry_init, capture_items):
+    mock_readinto = mock.Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(SocketIO, "readinto", mock_readinto)
+
+    sentry_init(
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("span")
+
+    with pytest.raises(TimeoutError):
+        with bugtracking.start_span(
+            name="name",
+            attributes={
+                ATTRIBUTE.SENTRY_OP: "op",
+            },
+        ):
+            conn = HTTPConnection("localhost", port=PORT)
+            conn.request("GET", "/bla")
+            conn.getresponse()
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    assert len(spans) == 2
+    span = spans[0]
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP] == "http.client"
+    assert span["name"] == f"GET http://localhost:{PORT}/bla"
+
+
+@pytest.mark.parametrize("tunnel_port", [8080, None])
+def test_proxy_http_tunnel(sentry_init, capture_items, tunnel_port):
+    sentry_init(
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        conn = HTTPConnection("localhost", PROXY_PORT)
+        conn.set_tunnel("api.example.com", tunnel_port)
+        conn.request("GET", "/foo?bar=1")
+        conn.getresponse()
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    (span,) = (
+        span
+        for span in spans
+        if span["attributes"].get(ATTRIBUTE.SENTRY_ORIGIN) == "auto.http.stdlib.httplib"
+    )
+
+    port_modifier = f":{tunnel_port}" if tunnel_port else ""
+    assert span["name"] == f"GET http://api.example.com{port_modifier}/foo"
+    assert span["attributes"][ATTRIBUTE.HTTP_REQUEST_METHOD] == "GET"
+    assert span["attributes"][ATTRIBUTE.NETWORK_PEER_ADDRESS] == "localhost"
+    assert span["attributes"][ATTRIBUTE.NETWORK_PEER_PORT] == PROXY_PORT
+
+    assert (
+        span["attributes"][ATTRIBUTE.URL_FULL]
+        == f"http://api.example.com{port_modifier}/foo?bar=1"
+    )
+    assert span["attributes"][ATTRIBUTE.URL_QUERY] == "bar=1"
+
+
+def test_chunked_response_span_covers_body_read(sentry_init, capture_items):
+    sentry_init(
+        traces_sample_rate=1.0,
+    )
+
+    min_expected_duration = CHUNK_DELAY * NUM_CHUNKS
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        conn = HTTPConnection("localhost", CHUNKED_PORT)
+        conn.request("GET", "/chunked")
+        response = conn.getresponse()
+        response.read()
+
+    bugtracking.flush()
+    http_span, parent_span = [item.payload for item in items]
+
+    duration = http_span["end_timestamp"] - http_span["start_timestamp"]
+    assert duration >= min_expected_duration
+
+
+@pytest.mark.parametrize(
+    "data_collection, expected_query",
+    [
+        pytest.param(
+            {},
+            "toy=tennisball&color=red&auth=%5BFiltered%5D",
+            id="data_collection_denylist_default",
+        ),
+        pytest.param(
+            {"url_query_params": {"mode": "denylist", "terms": ["toy"]}},
+            "toy=%5BFiltered%5D&color=red&auth=%5BFiltered%5D",
+            id="data_collection_denylist_custom_terms",
+        ),
+        pytest.param(
+            {"url_query_params": {"mode": "allowlist", "terms": ["toy"]}},
+            "toy=tennisball&color=%5BFiltered%5D&auth=%5BFiltered%5D",
+            id="data_collection_allowlist",
+        ),
+        pytest.param(
+            {"url_query_params": {"mode": "allowlist", "terms": ["auth"]}},
+            "toy=%5BFiltered%5D&color=%5BFiltered%5D&auth=%5BFiltered%5D",
+            id="data_collection_allowlist_sensitive_term",
+        ),
+        pytest.param(
+            {"url_query_params": {"mode": "off"}},
+            None,
+            id="data_collection_off",
+        ),
+    ],
+)
+def test_url_query_data_collection(
+    sentry_init, capture_items, data_collection, expected_query
+):
+    sentry_init(
+        integrations=[StdlibIntegration()],
+        traces_sample_rate=1.0,
+        data_collection=data_collection,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        conn = HTTPConnection("localhost", PORT)
+        conn.request(
+            "GET", "/some/random/url?toy=tennisball&color=red&auth=secret#frag"
+        )
+        conn.getresponse()
+
+    bugtracking.flush()
+
+    (span,) = (
+        item.payload
+        for item in items
+        if item.payload["attributes"].get(ATTRIBUTE.SENTRY_ORIGIN)
+        == "auto.http.stdlib.httplib"
+    )
+
+    if expected_query is None:
+        assert ATTRIBUTE.URL_QUERY not in span["attributes"]
+    else:
+        assert span["attributes"][ATTRIBUTE.URL_QUERY] == expected_query
+
+
+@pytest.mark.parametrize(
+    "data_collection, expected_suffix",
+    [
+        pytest.param(
+            {},
+            "?toy=tennisball&color=red&auth=%5BFiltered%5D#frag",
+            id="data_collection_denylist_default",
+        ),
+        pytest.param(
+            {"url_query_params": {"mode": "allowlist", "terms": ["toy"]}},
+            "?toy=tennisball&color=%5BFiltered%5D&auth=%5BFiltered%5D#frag",
+            id="data_collection_allowlist",
+        ),
+    ],
+)
+def test_url_full_reassembly(
+    sentry_init, capture_items, data_collection, expected_suffix
+):
+    sentry_init(
+        integrations=[StdlibIntegration()],
+        traces_sample_rate=1.0,
+        data_collection=data_collection,
+    )
+
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        conn = HTTPConnection("localhost", PORT)
+        conn.request(
+            "GET", "/some/random/url?toy=tennisball&color=red&auth=secret#frag"
+        )
+        conn.getresponse()
+
+    bugtracking.flush()
+
+    (span,) = (
+        item.payload
+        for item in items
+        if item.payload["attributes"].get(ATTRIBUTE.SENTRY_ORIGIN)
+        == "auto.http.stdlib.httplib"
+    )
+
+    base_url = "http://localhost:{}/some/random/url".format(PORT)
+    assert span["attributes"][ATTRIBUTE.URL_FULL] == base_url + expected_suffix
+
+
+@pytest.mark.parametrize(
+    "data_collection, expected_query, expects_url",
+    [
+        pytest.param(
+            {},
+            "toy=tennisball&color=red&auth=%5BFiltered%5D",
+            True,
+            id="data_collection_denylist_default",
+        ),
+        pytest.param(
+            {"url_query_params": {"mode": "off"}},
+            None,
+            True,
+            id="data_collection_off",
+        ),
+    ],
+)
+def test_crumb_url_query_data_collection(
+    sentry_init, capture_events, data_collection, expected_query, expects_url
+):
+    sentry_init(
+        integrations=[StdlibIntegration()],
+        data_collection=data_collection,
+    )
+    events = capture_events()
+
+    conn = HTTPConnection("localhost", PORT)
+    conn.request("GET", "/some/random/url?toy=tennisball&color=red&auth=secret#frag")
+    conn.getresponse()
+
+    capture_message("Testing!")
+
+    (event,) = events
+    (crumb,) = event["breadcrumbs"]["values"]
+
+    base_url = "http://localhost:{}/some/random/url".format(PORT)
+
+    if not expects_url:
+        assert SPANDATA.URL_QUERY not in crumb["data"]
+        assert SPANDATA.URL_FULL not in crumb["data"]
+        return
+
+    assert crumb["data"][SPANDATA.URL_FRAGMENT] == "frag"
+
+    if expected_query is None:
+        assert SPANDATA.URL_QUERY not in crumb["data"]
+        assert crumb["data"][SPANDATA.URL_FULL] == f"{base_url}#frag"
+    else:
+        assert crumb["data"][SPANDATA.URL_QUERY] == expected_query
+        assert crumb["data"][SPANDATA.URL_FULL] == f"{base_url}?{expected_query}#frag"
+
+
+def test_ignore_spans_url_attributes(sentry_init, capture_items):
+    sentry_init(
+        traces_sample_rate=1.0,
+        ignore_spans=[{"attributes": {"url.full": f"http://localhost:{PORT}/health"}}],
+    )
+    items = capture_items("span")
+
+    with bugtracking.start_span(name="custom parent"):
+        conn = HTTPConnection("localhost", port=PORT)
+        conn.request("GET", "/health")
+        conn.getresponse().read()
+        conn.request("GET", "/foo")
+        conn.getresponse().read()
+
+    bugtracking.flush()
+
+    http_spans = [
+        item.payload
+        for item in items
+        if item.payload["attributes"].get("sentry.op") == "http.client"
+    ]
+    assert len(http_spans) == 1
+    assert http_spans[0]["attributes"]["url.full"] == f"http://localhost:{PORT}/foo"

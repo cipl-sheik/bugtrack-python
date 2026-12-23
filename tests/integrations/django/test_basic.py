@@ -1,0 +1,1943 @@
+import inspect
+import json
+import os
+import re
+import sys
+from functools import partial
+from io import BytesIO
+from unittest.mock import patch
+
+import pytest
+from django import VERSION as DJANGO_VERSION
+from django.contrib.auth.models import User
+from django.core.management import execute_from_command_line
+from django.db.utils import DataError, OperationalError, ProgrammingError
+from django.http.request import RawPostDataException
+from django.template.context import make_context
+from django.utils.functional import SimpleLazyObject
+from werkzeug.test import Client
+
+try:
+    from django.urls import reverse
+except ImportError:
+    from django.core.urlresolvers import reverse
+
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+from bugtracking import capture_exception, capture_message
+from bugtracking._compat import PY310
+from bugtracking.consts import OP
+from bugtracking.integrations.django import (
+    DjangoIntegration,
+    DjangoRequestExtractor,
+    _get_db_attributes,
+)
+from bugtracking.integrations.django.signals_handlers import _get_receiver_name
+from bugtracking.integrations.executing import ExecutingIntegration
+from bugtracking.profiler.utils import get_frame_name
+from tests.conftest import unpack_werkzeug_response
+from tests.integrations.django.myapp.signals import myapp_custom_signal_silenced
+from tests.integrations.django.myapp.wsgi import application
+from tests.integrations.django.utils import pytest_mark_django_db_decorator
+
+DJANGO_VERSION = DJANGO_VERSION[:2]
+
+
+@pytest.fixture
+def client():
+    return Client(application)
+
+
+def test_view_exceptions(
+    sentry_init,
+    client,
+    capture_exceptions,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    exceptions = capture_exceptions()
+    items = capture_items("event")
+    client.get(reverse("view_exc"))
+
+    (error,) = exceptions
+    assert isinstance(error, ZeroDivisionError)
+
+    (event,) = (item.payload for item in items)
+
+    assert event["exception"]["values"][0]["mechanism"]["type"] == "django"
+
+
+def test_ensures_x_forwarded_header_is_honored_in_sdk_when_enabled_in_django(
+    sentry_init,
+    client,
+    capture_exceptions,
+    capture_items,
+    settings,
+):
+    """
+    Test that ensures if django settings.USE_X_FORWARDED_HOST is set to True
+    then the SDK sets the request url to the `HTTP_X_FORWARDED_FOR`
+    """
+    settings.USE_X_FORWARDED_HOST = True
+
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    exceptions = capture_exceptions()
+    items = capture_items("event")
+    client.get(reverse("view_exc"), headers={"X_FORWARDED_HOST": "example.com"})
+
+    (error,) = exceptions
+    assert isinstance(error, ZeroDivisionError)
+
+    (event,) = (item.payload for item in items)
+
+    assert event["request"]["url"] == "http://example.com/view-exc"
+
+
+def test_ensures_x_forwarded_header_is_not_honored_when_unenabled_in_django(
+    sentry_init,
+    client,
+    capture_exceptions,
+    capture_items,
+):
+    """
+    Test that ensures if django settings.USE_X_FORWARDED_HOST is set to False
+    then the SDK sets the request url to the `HTTP_POST`
+    """
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    exceptions = capture_exceptions()
+    items = capture_items("event")
+    client.get(reverse("view_exc"), headers={"X_FORWARDED_HOST": "example.com"})
+
+    (error,) = exceptions
+    assert isinstance(error, ZeroDivisionError)
+    (event,) = (item.payload for item in items)
+
+    assert event["request"]["url"] == "http://localhost/view-exc"
+
+
+def test_middleware_exceptions(sentry_init, client, capture_exceptions):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    exceptions = capture_exceptions()
+    client.get(reverse("middleware_exc"))
+
+    (error,) = exceptions
+    assert isinstance(error, ZeroDivisionError)
+
+
+def test_request_captured(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    items = capture_items("event")
+    content, status, headers = unpack_werkzeug_response(client.get(reverse("message")))
+
+    assert content == b"ok"
+
+    (event,) = (item.payload for item in items)
+
+    assert event["transaction"] == "/message"
+    assert event["request"] == {
+        "env": {"SERVER_NAME": "localhost", "SERVER_PORT": "80"},
+        "headers": {"Host": "localhost"},
+        "method": "GET",
+        "url": "http://localhost/message",
+    }
+
+
+def test_has_trace_if_performance_enabled(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(
+                http_methods_to_capture=("HEAD",),
+            )
+        ],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("event", "span")
+    client.head(reverse("view_exc_with_msg"))
+
+    (
+        msg_event,
+        error_event,
+    ) = (item.payload for item in items if item.type == "event")
+
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+    assert spans[3]["is_segment"] is True
+    assert "trace_id" in spans[3]
+
+    assert msg_event["contexts"]["trace"]
+    assert "trace_id" in msg_event["contexts"]["trace"]
+
+    assert error_event["contexts"]["trace"]
+    assert "trace_id" in error_event["contexts"]["trace"]
+
+    assert (
+        msg_event["contexts"]["trace"]["trace_id"]
+        == error_event["contexts"]["trace"]["trace_id"]
+        == spans[3]["trace_id"]
+    )
+
+
+def test_has_trace_if_performance_disabled(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    items = capture_items("event")
+    client.head(reverse("view_exc_with_msg"))
+
+    (
+        msg_event,
+        error_event,
+    ) = (item.payload for item in items)
+
+    assert msg_event["contexts"]["trace"]
+    assert "trace_id" in msg_event["contexts"]["trace"]
+
+    assert error_event["contexts"]["trace"]
+    assert "trace_id" in error_event["contexts"]["trace"]
+
+    assert (
+        msg_event["contexts"]["trace"]["trace_id"]
+        == error_event["contexts"]["trace"]["trace_id"]
+    )
+
+
+def test_trace_from_headers_if_performance_enabled(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(
+                http_methods_to_capture=("HEAD",),
+            )
+        ],
+        traces_sample_rate=1.0,
+    )
+
+    trace_id = "582b43a4192642f0b136d5159a501701"
+    sentry_trace_header = "{}-{}-{}".format(trace_id, "6e8f22c393e68f19", 1)
+
+    items = capture_items("event", "span")
+    client.head(
+        reverse("view_exc_with_msg"), headers={"sentry-trace": sentry_trace_header}
+    )
+
+    (
+        msg_event,
+        error_event,
+    ) = (item.payload for item in items if item.type == "event")
+
+    assert msg_event["contexts"]["trace"]
+    assert "trace_id" in msg_event["contexts"]["trace"]
+
+    assert error_event["contexts"]["trace"]
+    assert "trace_id" in error_event["contexts"]["trace"]
+
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+    assert spans[3]["is_segment"] is True
+    assert "trace_id" in spans[3]
+
+    assert msg_event["contexts"]["trace"]["trace_id"] == trace_id
+    assert error_event["contexts"]["trace"]["trace_id"] == trace_id
+    assert spans[3]["trace_id"] == trace_id
+
+
+def test_trace_from_headers_if_performance_disabled(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(
+                http_methods_to_capture=("HEAD",),
+            )
+        ],
+    )
+
+    trace_id = "582b43a4192642f0b136d5159a501701"
+    sentry_trace_header = "{}-{}-{}".format(trace_id, "6e8f22c393e68f19", 1)
+
+    items = capture_items("event")
+    client.head(
+        reverse("view_exc_with_msg"), headers={"sentry-trace": sentry_trace_header}
+    )
+
+    (
+        msg_event,
+        error_event,
+    ) = (item.payload for item in items)
+
+    assert msg_event["contexts"]["trace"]
+    assert "trace_id" in msg_event["contexts"]["trace"]
+
+    assert error_event["contexts"]["trace"]
+    assert "trace_id" in error_event["contexts"]["trace"]
+
+    assert msg_event["contexts"]["trace"]["trace_id"] == trace_id
+    assert error_event["contexts"]["trace"]["trace_id"] == trace_id
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator()
+def test_user_captured(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    items = capture_items("event")
+    content, status, headers = unpack_werkzeug_response(client.get(reverse("mylogin")))
+    assert content == b"ok"
+
+    bugtracking.flush()
+    assert not items
+
+    content, status, headers = unpack_werkzeug_response(client.get(reverse("message")))
+    assert content == b"ok"
+
+    (event,) = (item.payload for item in items)
+
+    assert event["user"] == {
+        "email": "lennon@thebeatles.com",
+        "username": "john",
+        "id": "1",
+    }
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator()
+def test_materialized_user_captured(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        traces_sample_rate=1.0,
+    )
+
+    content, status, headers = unpack_werkzeug_response(client.get(reverse("mylogin")))
+    assert content == b"ok"
+
+    items = capture_items("span")
+
+    content, status, headers = unpack_werkzeug_response(
+        client.get(reverse("template_test"))
+    )
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    (span,) = (span for span in spans if span["name"] == "/template-test")
+
+    assert span["attributes"][ATTRIBUTE.USER_ID] == "1"
+    assert span["attributes"][ATTRIBUTE.USER_EMAIL] == "lennon@thebeatles.com"
+    assert span["attributes"][ATTRIBUTE.USER_NAME] == "john"
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator()
+def test_queryset_repr(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+
+    User.objects.create_user("john", "lennon@thebeatles.com", "johnpassword")
+    items = capture_items("event")
+
+    try:
+        my_queryset = User.objects.all()
+        my_queryset_method = my_queryset.count  # noqa
+        1 / 0
+    except Exception:
+        capture_exception()
+
+    (event,) = (item.payload for item in items)
+
+    (exception,) = event["exception"]["values"]
+    assert exception["type"] == "ZeroDivisionError"
+    (frame,) = exception["stacktrace"]["frames"]
+    assert frame["vars"]["my_queryset"].startswith(
+        "<QuerySet from django.db.models.query at"
+    )
+    assert frame["vars"]["my_queryset_method"].startswith(
+        "<bound method QuerySet.count of <QuerySet from django.db.models.query at"
+    )
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator()
+def test_context_nested_queryset_repr(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    User.objects.create_user("john", "lennon@thebeatles.com", "johnpassword")
+    items = capture_items("event")
+
+    try:
+        context = make_context({"entries": User.objects.all()})  # noqa
+        1 / 0
+    except Exception:
+        capture_exception()
+
+    (event,) = (item.payload for item in items)
+
+    (exception,) = event["exception"]["values"]
+    assert exception["type"] == "ZeroDivisionError"
+    (frame,) = exception["stacktrace"]["frames"]
+    assert "<User: " not in frame["vars"]["context"]
+
+
+def test_custom_error_handler_request_context(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    items = capture_items("event")
+    content, status, headers = unpack_werkzeug_response(client.post("/404"))
+    assert status.lower() == "404 not found"
+
+    (event,) = (item.payload for item in items)
+
+    assert event["message"] == "not found"
+    assert event["level"] == "error"
+    assert event["request"] == {
+        "env": {"SERVER_NAME": "localhost", "SERVER_PORT": "80"},
+        "headers": {"Host": "localhost"},
+        "method": "POST",
+        "url": "http://localhost/404",
+    }
+
+
+def test_500(sentry_init, client):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+
+    content, status, headers = unpack_werkzeug_response(client.get("/view-exc"))
+    assert status.lower() == "500 internal server error"
+    content = content.decode("utf-8")
+
+    assert content == "Sentry error."
+
+
+@pytest.mark.forked
+def test_management_command_raises():
+    # This just checks for our assumption that Django passes through all
+    # exceptions by default, so our excepthook can be used for management
+    # commands.
+    with pytest.raises(ZeroDivisionError):
+        execute_from_command_line(["manage.py", "mycrash"])
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator()
+@pytest.mark.parametrize("with_integration", [True, False])
+def test_sql_queries(
+    sentry_init,
+    capture_items,
+    with_integration,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()] if with_integration else [],
+        data_collection={"database_query_data": True},
+    )
+
+    from django.db import connection
+
+    items = capture_items("event")
+
+    sql = connection.cursor()
+
+    bugtracking.get_isolation_scope().clear_breadcrumbs()
+
+    with pytest.raises(OperationalError):
+        # table doesn't even exist
+        sql.execute("""SELECT count(*) FROM people_person WHERE foo = %s""", [123])
+
+    capture_message("HI")
+
+    (event,) = (item.payload for item in items)
+
+    if with_integration:
+        crumb = event["breadcrumbs"]["values"][-1]
+
+        assert crumb["message"] == "SELECT count(*) FROM people_person WHERE foo = %s"
+        assert crumb["data"]["db.params"] == [123]
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator()
+def test_sql_dict_query_params(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        data_collection={"database_query_data": True},
+    )
+
+    from django.db import connections
+
+    if "postgres" not in connections:
+        pytest.skip("postgres tests disabled")
+
+    sql = connections["postgres"].cursor()
+
+    items = capture_items("event")
+    bugtracking.get_isolation_scope().clear_breadcrumbs()
+
+    with pytest.raises(ProgrammingError):
+        sql.execute(
+            """SELECT count(*) FROM people_person WHERE foo = %(my_foo)s""",
+            {"my_foo": 10},
+        )
+
+    capture_message("HI")
+
+    (event,) = (item.payload for item in items)
+
+    crumb = event["breadcrumbs"]["values"][-1]
+    assert crumb["message"] == (
+        "SELECT count(*) FROM people_person WHERE foo = %(my_foo)s"
+    )
+    assert crumb["data"]["db.params"] == {"my_foo": 10}
+
+
+@pytest.mark.forked
+def test_response_trace(
+    sentry_init,
+    client,
+    capture_items,
+    render_span_tree,
+):
+    pytest.importorskip("rest_framework")
+
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("span")
+    content, status, headers = unpack_werkzeug_response(
+        client.get(reverse("rest_json_response"))
+    )
+    assert status == "200 OK"
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+
+    assert '- sentry.op="view.render": name="serialize response"' in render_span_tree(
+        spans
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda sql: sql.SQL("SELECT %(my_param)s FROM {mytable}").format(
+            mytable=sql.Identifier("foobar")
+        ),
+        lambda sql: sql.SQL('SELECT %(my_param)s FROM "foobar"'),
+    ],
+)
+@pytest.mark.forked
+@pytest_mark_django_db_decorator()
+def test_sql_psycopg2_string_composition(
+    sentry_init,
+    capture_items,
+    query,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        data_collection={"database_query_data": True},
+    )
+    from django.db import connections
+
+    if "postgres" not in connections:
+        pytest.skip("postgres tests disabled")
+
+    import psycopg2.sql
+
+    sql = connections["postgres"].cursor()
+
+    bugtracking.get_isolation_scope().clear_breadcrumbs()
+
+    items = capture_items("event")
+
+    with pytest.raises(ProgrammingError):
+        sql.execute(query(psycopg2.sql), {"my_param": 10})
+
+    capture_message("HI")
+
+    (event,) = (item.payload for item in items)
+
+    crumb = event["breadcrumbs"]["values"][-1]
+    assert crumb["message"] == ('SELECT %(my_param)s FROM "foobar"')
+    assert crumb["data"]["db.params"] == {"my_param": 10}
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator()
+def test_sql_psycopg2_placeholders(
+    sentry_init,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        data_collection={"database_query_data": True},
+    )
+    from django.db import connections
+
+    if "postgres" not in connections:
+        pytest.skip("postgres tests disabled")
+
+    import psycopg2.sql
+
+    sql = connections["postgres"].cursor()
+
+    items = capture_items("event")
+    bugtracking.get_isolation_scope().clear_breadcrumbs()
+
+    with pytest.raises(DataError):
+        names = ["foo", "bar"]
+        identifiers = [psycopg2.sql.Identifier(name) for name in names]
+        placeholders = [
+            psycopg2.sql.Placeholder(var) for var in ["first_var", "second_var"]
+        ]
+        sql.execute("create table my_test_table (foo text, bar date)")
+
+        query = psycopg2.sql.SQL("insert into my_test_table ({}) values ({})").format(
+            psycopg2.sql.SQL(", ").join(identifiers),
+            psycopg2.sql.SQL(", ").join(placeholders),
+        )
+        sql.execute(query, {"first_var": "fizz", "second_var": "not a date"})
+
+    capture_message("HI")
+
+    (event,) = (item.payload for item in items)
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    assert event["breadcrumbs"]["values"][-2:] == [
+        {
+            "category": "query",
+            "data": {"db.paramstyle": "format"},
+            "message": "create table my_test_table (foo text, bar date)",
+            "type": "default",
+        },
+        {
+            "category": "query",
+            "data": {
+                "db.params": {"first_var": "fizz", "second_var": "not a date"},
+                "db.paramstyle": "format",
+            },
+            "message": 'insert into my_test_table ("foo", "bar") values (%(first_var)s, '
+            "%(second_var)s)",
+            "type": "default",
+        },
+    ]
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator(transaction=True)
+def test_django_connect_trace(
+    sentry_init,
+    client,
+    capture_items,
+    render_span_tree,
+):
+    """
+    Verify we record a span when opening a new database.
+    """
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        traces_sample_rate=1.0,
+    )
+
+    from django.db import connections
+
+    if "postgres" not in connections:
+        pytest.skip("postgres tests disabled")
+
+    # trigger Django to open a new connection by marking the existing one as None.
+    connections["postgres"].connection = None
+
+    items = capture_items("span")
+
+    content, status, headers = unpack_werkzeug_response(
+        client.get(reverse("postgres_select"))
+    )
+    assert status == "200 OK"
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+
+    for span in spans:
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "db":
+            attributes = span.get("attributes")
+            assert attributes.get(ATTRIBUTE.DB_SYSTEM_NAME) == "postgresql"
+
+    assert '- sentry.op="db": name="connect"' in render_span_tree(spans)
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator(transaction=True)
+def test_django_connect_breadcrumbs(
+    sentry_init,
+    capture_items,
+):
+    """
+    Verify we record a breadcrumb when opening a new database.
+    """
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        data_collection={"database_query_data": True},
+    )
+
+    from django.db import connections
+
+    if "postgres" not in connections:
+        pytest.skip("postgres tests disabled")
+
+    # trigger Django to open a new connection by marking the existing one as None.
+    connections["postgres"].connection = None
+
+    items = capture_items("event")
+
+    cursor = connections["postgres"].cursor()
+    cursor.execute("select 1")
+
+    # trigger recording of event.
+    capture_message("HI")
+    (event,) = (item.payload for item in items)
+
+    for crumb in event["breadcrumbs"]["values"]:
+        del crumb["timestamp"]
+
+    assert event["breadcrumbs"]["values"][-2:] == [
+        {"message": "connect", "category": "query", "type": "default"},
+        {
+            "message": "select 1",
+            "category": "query",
+            "data": {"db.paramstyle": "format"},
+            "type": "default",
+        },
+    ]
+
+
+@pytest.mark.forked
+@pytest_mark_django_db_decorator(transaction=True)
+def test_db_connection_span_data(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        data_collection={"database_query_data": True},
+        traces_sample_rate=1.0,
+    )
+
+    from django.db import connections
+
+    if "postgres" not in connections:
+        pytest.skip("postgres tests disabled")
+
+    # trigger Django to open a new connection by marking the existing one as None.
+    connections["postgres"].connection = None
+
+    items = capture_items("span")
+
+    content, status, headers = unpack_werkzeug_response(
+        client.get(reverse("postgres_select"))
+    )
+    assert status == "200 OK"
+
+    bugtracking.flush()
+
+    spans = [item.payload for item in items]
+
+    for span in spans:
+        if span["attributes"].get(ATTRIBUTE.SENTRY_OP) == "db":
+            attributes = span.get("attributes")
+            assert attributes.get(ATTRIBUTE.DB_SYSTEM_NAME) == "postgresql"
+            conn_params = connections["postgres"].get_connection_params()
+            assert attributes.get(ATTRIBUTE.DB_NAMESPACE) is not None
+            assert attributes.get(ATTRIBUTE.DB_NAMESPACE) == conn_params.get(
+                "database"
+            ) or conn_params.get("dbname")
+            assert attributes.get(ATTRIBUTE.SERVER_ADDRESS) == os.environ.get(
+                "SENTRY_PYTHON_TEST_POSTGRES_HOST", "localhost"
+            )
+            assert attributes.get(ATTRIBUTE.SERVER_PORT) == os.environ.get(
+                "SENTRY_PYTHON_TEST_POSTGRES_PORT", "5432"
+            )
+
+
+def test_get_db_attributes_custom_backend():
+    class DummyBackend:
+        # https://github.com/mongodb/mongo-python-driver/blob/6ffae5522c960252b8c9adfe2a19b29ff28187cb/pymongo/collection.py#L126
+        def __getattr__(self, attr):
+            return self
+
+        def __call__(self):
+            raise TypeError
+
+        def get_connection_params(self):
+            return {}
+
+    try:
+        _get_db_attributes(DummyBackend())
+    except TypeError:
+        pytest.fail("A TypeError was raised")
+
+
+@pytest.mark.parametrize(
+    "client_url,expected_transaction,expected_source,expected_response",
+    [
+        ("/message", "/message", "route", b"ok"),
+        ("/404", "/404", "url", b"404"),
+    ],
+)
+def test_segment_name(
+    sentry_init,
+    client,
+    capture_items,
+    client_url,
+    expected_transaction,
+    expected_source,
+    expected_response,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("event", "span")
+
+    content, status, headers = unpack_werkzeug_response(client.get(client_url))
+    assert content == expected_response
+
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+
+    assert spans[2]["is_segment"] is True
+    assert (
+        spans[2]["attributes"][ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE] == expected_source
+    )
+
+    (event,) = (item.payload for item in items if item.type == "event")
+
+    assert event["transaction"] == expected_transaction
+
+
+@pytest.mark.parametrize(
+    "client_url,expected_transaction,expected_source,expected_response",
+    [
+        ("/message", "/message", "route", b"ok"),
+        ("/404", "/404", "url", b"404"),
+    ],
+)
+def test_segment_name_tracing_disabled(
+    sentry_init,
+    client,
+    capture_items,
+    client_url,
+    expected_transaction,
+    expected_source,
+    expected_response,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    items = capture_items("event")
+
+    content, status, headers = unpack_werkzeug_response(client.get(client_url))
+    assert content == expected_response
+
+    (event,) = (item.payload for item in items if item.type == "event")
+
+    assert event["transaction"] == expected_transaction
+
+
+def test_http_route(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        traces_sample_rate=1.0,
+    )
+
+    items = capture_items("span")
+
+    unpack_werkzeug_response(client.get("/message"))
+
+    bugtracking.flush()
+    (segment,) = (item.payload for item in items if item.payload.get("is_segment"))
+    assert segment["attributes"][ATTRIBUTE.HTTP_ROUTE] == "/message"
+
+
+def test_request_body(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    items = capture_items("event")
+    content, status, headers = unpack_werkzeug_response(
+        client.post(reverse("post_echo"), data=b"heyooo", content_type="text/plain")
+    )
+    assert status.lower() == "200 ok"
+    assert content == b"heyooo"
+
+    (event,) = (item.payload for item in items)
+
+    assert event["message"] == "hi"
+    assert event["request"]["data"] == ""
+    assert event["_meta"]["request"]["data"][""] == {
+        "rem": [["!raw", "x"]],
+    }
+
+    del items[:]
+
+    content, status, headers = unpack_werkzeug_response(
+        client.post(
+            reverse("post_echo"),
+            data=b'{"hey": 42}',
+            content_type="application/json",
+        )
+    )
+    assert status.lower() == "200 ok"
+    assert content == b'{"hey": 42}'
+
+    (event,) = (item.payload for item in items)
+
+    assert event["message"] == "hi"
+    assert event["request"]["data"] == {"hey": 42}
+    assert "" not in event
+
+
+@pytest.mark.parametrize(
+    "data_collection, expect_body",
+    [
+        pytest.param({}, True, id="data_collection_http_bodies_default"),
+        pytest.param(
+            {"http_bodies": ["incoming_request"]},
+            True,
+            id="data_collection_http_bodies_incoming_request",
+        ),
+        pytest.param(
+            {"http_bodies": ["outgoing_request"]},
+            False,
+            id="data_collection_http_bodies_outgoing_request_only",
+        ),
+        pytest.param(
+            {"http_bodies": []}, False, id="data_collection_http_bodies_empty"
+        ),
+    ],
+)
+def test_request_body_data_collection(
+    sentry_init, client, capture_items, data_collection, expect_body
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        data_collection=data_collection,
+    )
+    items = capture_items("event")
+
+    data = {"hey": 42}
+    content, status, headers = unpack_werkzeug_response(
+        client.post(
+            reverse("post_echo"),
+            data=json.dumps(data).encode("utf-8"),
+            content_type="application/json",
+        )
+    )
+    assert status.lower() == "200 ok"
+
+    (event,) = (item.payload for item in items)
+
+    if expect_body:
+        assert event["request"]["data"] == data
+    else:
+        assert "data" not in event["request"]
+
+
+def test_request_body_dropped_with_form_and_files_data_collection(
+    sentry_init, client, capture_items
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        max_request_body_size="always",
+        data_collection={"http_bodies": []},
+    )
+    items = capture_items("event")
+
+    content, status, headers = unpack_werkzeug_response(
+        client.post(
+            reverse("post_echo"),
+            data={"foo": "bar", "file": (BytesIO(b"hello"), "hello.txt")},
+        )
+    )
+    assert status.lower() == "200 ok"
+
+    (event,) = (item.payload for item in items)
+
+    assert "data" not in event["request"]
+    assert "data" not in event.get("_meta", {}).get("request", {})
+
+
+def test_oversized_request_body_not_annotated_data_collection(
+    sentry_init, client, capture_items
+):
+    """
+    The gating happens before the size check, so an oversized body is dropped
+    outright instead of being reported as removed because of the size limit.
+    """
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        max_request_body_size="small",
+        data_collection={"http_bodies": []},
+    )
+    items = capture_items("event")
+
+    content, status, headers = unpack_werkzeug_response(
+        client.post(
+            reverse("post_echo"),
+            data=b"a" * 2000,
+            content_type="text/plain",
+        )
+    )
+    assert status.lower() == "200 ok"
+
+    (event,) = (item.payload for item in items)
+
+    assert "data" not in event["request"]
+    assert "data" not in event.get("_meta", {}).get("request", {})
+
+
+def test_read_request(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    items = capture_items("event")
+
+    content, status, headers = unpack_werkzeug_response(
+        client.post(
+            reverse("read_body_and_view_exc"),
+            data=b'{"hey": 42}',
+            content_type="application/json",
+        )
+    )
+
+    assert status.lower() == "500 internal server error"
+
+    (event,) = (item.payload for item in items)
+
+    assert "data" not in event["request"]
+
+
+def test_request_body_already_read(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+
+    class MockExtractor(DjangoRequestExtractor):
+        def raw_data(self):
+            raise RawPostDataException
+
+    items = capture_items("event")
+
+    with patch("bugtracking.integrations.django.DjangoRequestExtractor", MockExtractor):
+        client.post(
+            reverse("post_echo"),
+            data=b'{"hey": 42}',
+            content_type="application/json",
+        )
+
+        (event,) = (item.payload for item in items)
+
+    assert event["message"] == "hi"
+    assert "data" not in event["request"]
+
+
+@pytest.mark.parametrize(
+    "route, expected_data",
+    [
+        (
+            "sensitive_post_parameters",
+            {"name": "Jane", "credit_card_number": "[Filtered]"},
+        ),
+        (
+            "sensitive_post_parameters_all",
+            {"name": "[Filtered]", "credit_card_number": "[Filtered]"},
+        ),
+        (
+            "rest_framework_sensitive_post_parameters",
+            {"name": "Jane", "credit_card_number": "[Filtered]"},
+        ),
+    ],
+)
+def test_sensitive_post_parameters(
+    sentry_init, client, capture_events, route, expected_data
+):
+    if route == "rest_framework_sensitive_post_parameters":
+        pytest.importorskip("rest_framework")
+
+    sentry_init(integrations=[DjangoIntegration()])
+    events = capture_events()
+
+    client.post(
+        reverse(route),
+        data={"name": "Jane", "credit_card_number": "4111111111111111"},
+    )
+
+    (event,) = events
+    assert event["request"]["data"] == expected_data
+
+
+def test_template_tracing_meta(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+
+    items = capture_items("event")
+
+    content, _, _ = unpack_werkzeug_response(client.get(reverse("template_test3")))
+    rendered_meta = content.decode("utf-8")
+
+    events = [item.payload for item in items]
+
+    traceparent, baggage = events[0]["message"].split("\n")
+    assert traceparent != ""
+    assert baggage != ""
+
+    match = re.match(
+        r'^<meta name="sentry-trace" content="([^\"]*)"><meta name="baggage" content="([^\"]*)">\n',
+        rendered_meta,
+    )
+    assert match is not None
+    assert match.group(1) == traceparent
+
+    rendered_baggage = match.group(2)
+    assert rendered_baggage == baggage
+
+
+@pytest.mark.parametrize("with_executing_integration", [[], [ExecutingIntegration()]])
+def test_template_exception(
+    sentry_init,
+    client,
+    capture_items,
+    with_executing_integration,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()] + with_executing_integration,
+    )
+    items = capture_items("event")
+
+    content, status, headers = unpack_werkzeug_response(
+        client.get(reverse("template_exc"))
+    )
+    assert status.lower() == "500 internal server error"
+
+    (event,) = (item.payload for item in items)
+
+    exception = event["exception"]["values"][-1]
+    assert exception["type"] == "TemplateSyntaxError"
+
+    frames = [
+        f
+        for f in exception["stacktrace"]["frames"]
+        if not f["filename"].startswith("django/")
+    ]
+    view_frame, template_frame = frames[-2:]
+
+    assert template_frame["context_line"] == "{% invalid template tag %}\n"
+    assert template_frame["pre_context"] == ["5\n", "6\n", "7\n", "8\n", "9\n"]
+
+    assert template_frame["post_context"] == ["11\n", "12\n", "13\n", "14\n", "15\n"]
+    assert template_frame["lineno"] == 10
+    assert template_frame["filename"].endswith("error.html")
+
+    filenames = [
+        (f.get("function"), f.get("module")) for f in exception["stacktrace"]["frames"]
+    ]
+
+    if with_executing_integration:
+        assert filenames[-3:] == [
+            ("Parser.parse", "django.template.base"),
+            (None, None),
+            ("Parser.invalid_block_tag", "django.template.base"),
+        ]
+    else:
+        assert filenames[-3:] == [
+            ("parse", "django.template.base"),
+            (None, None),
+            ("invalid_block_tag", "django.template.base"),
+        ]
+
+
+@pytest.mark.parametrize(
+    "route", ["rest_framework_exc", "rest_framework_read_body_and_exc"]
+)
+@pytest.mark.parametrize(
+    "ct,body",
+    [
+        ["application/json", {"foo": "bar"}],
+        ["application/json", 1],
+        ["application/json", "foo"],
+        ["application/x-www-form-urlencoded", {"foo": "bar"}],
+    ],
+)
+def test_rest_framework_basic(
+    sentry_init,
+    client,
+    capture_items,
+    capture_exceptions,
+    ct,
+    body,
+    route,
+):
+    pytest.importorskip("rest_framework")
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+    exceptions = capture_exceptions()
+    items = capture_items("event")
+
+    if ct == "application/json":
+        client.post(
+            reverse(route), data=json.dumps(body), content_type="application/json"
+        )
+    elif ct == "application/x-www-form-urlencoded":
+        client.post(reverse(route), data=body)
+    else:
+        raise AssertionError("unreachable")
+
+    (error,) = exceptions
+    assert isinstance(error, ZeroDivisionError)
+
+    (event,) = (item.payload for item in items)
+
+    assert event["exception"]["values"][0]["mechanism"]["type"] == "django"
+
+    assert event["request"]["data"] == body
+    assert event["request"]["headers"]["Content-Type"] == ct
+
+
+def test_rest_framework_authentication_span(
+    sentry_init,
+    client,
+    capture_items,
+    render_span_tree,
+):
+    pytest.importorskip("rest_framework")
+    sentry_init(
+        integrations=[
+            DjangoIntegration(middleware_spans=False, signals_spans=False),
+        ],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("span")
+
+    client.get(reverse("rest_authenticated_hello"))
+
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+
+    assert (
+        render_span_tree(spans)
+        == """\
+- sentry.op="http.server": name="/rest-authenticated-hello"
+  - sentry.op="view": name="authenticate"\
+"""
+    )
+
+
+def test_rest_framework_authentication_span_without_authenticators(
+    sentry_init,
+    client,
+    capture_items,
+):
+    pytest.importorskip("rest_framework")
+    sentry_init(
+        integrations=[
+            DjangoIntegration(middleware_spans=False, signals_spans=False),
+        ],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("span")
+
+    client.get(reverse("rest_unauthenticated_hello"))
+
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+
+    # only the root span
+    assert len(spans) == 1
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["rest_permission_denied_exc", "permission_denied_exc"]
+)
+def test_does_not_capture_403(
+    sentry_init,
+    client,
+    capture_items,
+    endpoint,
+):
+    if endpoint == "rest_permission_denied_exc":
+        pytest.importorskip("rest_framework")
+
+    sentry_init(
+        integrations=[DjangoIntegration()],
+    )
+
+    items = capture_items("event", "span")
+
+    _, status, _ = unpack_werkzeug_response(client.get(reverse(endpoint)))
+    assert status.lower() == "403 forbidden"
+
+    assert not items
+
+
+@pytest.mark.parametrize(
+    ("integration_kwargs", "endpoint", "status", "expected_type"),
+    (
+        # Django only turns exceptions into 4xx responses, so with the default
+        # (the 5xx range) none of them are reported
+        ({}, "permission_denied_exc", "403 forbidden", None),
+        ({}, "http404_exc", "404 not found", None),
+        (
+            {"failed_request_status_codes": set()},
+            "permission_denied_exc",
+            "403 forbidden",
+            None,
+        ),
+        (
+            {"failed_request_status_codes": {403, *range(500, 600)}},
+            "permission_denied_exc",
+            "403 forbidden",
+            "PermissionDenied",
+        ),
+        (
+            {"failed_request_status_codes": {404, *range(500, 600)}},
+            "http404_exc",
+            "404 not found",
+            "Http404",
+        ),
+        # Only the status codes that were opted into are reported
+        (
+            {"failed_request_status_codes": {403}},
+            "http404_exc",
+            "404 not found",
+            None,
+        ),
+    ),
+)
+def test_failed_request_status_codes(
+    sentry_init,
+    client,
+    capture_events,
+    integration_kwargs,
+    endpoint,
+    status,
+    expected_type,
+):
+    sentry_init(integrations=[DjangoIntegration(**integration_kwargs)])
+    events = capture_events()
+
+    _, response_status, _ = unpack_werkzeug_response(client.get(reverse(endpoint)))
+    assert response_status.lower() == status
+
+    # The test app's handler404 captures a message, ignore it here
+    error_events = [event for event in events if "exception" in event]
+
+    if expected_type is None:
+        assert not error_events
+    else:
+        (event,) = error_events
+        (exception,) = event["exception"]["values"]
+        assert exception["type"] == expected_type
+        assert exception["mechanism"]["type"] == "django"
+        assert exception["mechanism"]["handled"] is True
+
+
+@pytest.mark.parametrize(
+    "integration_kwargs",
+    (
+        {},
+        {"failed_request_status_codes": set()},
+        {"failed_request_status_codes": {404}},
+    ),
+)
+def test_failed_request_status_codes_unhandled_exception(
+    sentry_init, client, capture_events, integration_kwargs
+):
+    """
+    Exceptions Django gives up on are always reported, exactly once, no matter how
+    failed_request_status_codes is set.
+    """
+    sentry_init(integrations=[DjangoIntegration(**integration_kwargs)])
+    events = capture_events()
+
+    _, status, _ = unpack_werkzeug_response(client.get(reverse("view_exc")))
+    assert status.lower() == "500 internal server error"
+
+    (event,) = events
+    (exception,) = event["exception"]["values"]
+    assert exception["type"] == "ZeroDivisionError"
+    assert exception["mechanism"]["type"] == "django"
+    assert exception["mechanism"]["handled"] is False
+
+
+def test_render_spans(
+    sentry_init,
+    client,
+    capture_items,
+    render_span_tree,
+):
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        traces_sample_rate=1.0,
+    )
+    views_tests = [
+        (
+            reverse("template_test2"),
+            '- sentry.op="template.render": name="[user_name.html, ...]"',
+        ),
+    ]
+    if DJANGO_VERSION >= (1, 7):
+        views_tests.append(
+            (
+                reverse("template_test"),
+                '- sentry.op="template.render": name="user_name.html"',
+            ),
+        )
+
+    for url, expected_line in views_tests:
+        items = capture_items("span")
+        client.get(url)
+        bugtracking.flush()
+        spans = [item.payload for item in items]
+        assert expected_line in render_span_tree(spans)
+
+
+@pytest.mark.forked
+@pytest.mark.xfail(
+    reason="This test needs to be adapted to span streaming once we re-add template context on spans: https://github.com/getsentry/sentry-python/issues/7273"
+)
+@pytest_mark_django_db_decorator()
+def test_render_spans_queryset_in_data(sentry_init, client, capture_events):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(
+                cache_spans=False,
+                middleware_spans=False,
+                signals_spans=False,
+            )
+        ],
+        traces_sample_rate=1.0,
+    )
+    events = capture_events()
+
+    client.get(reverse("template_test4"))
+
+    (transaction,) = events
+    template_context = transaction["spans"][-1]["data"]["context"]
+
+    assert template_context["user_age"] == 25
+    assert template_context["complex_context"].startswith(
+        "<QuerySet from django.db.models.query at "
+    )
+    assert template_context["complex_dict"]["a"] == 1
+    assert template_context["complex_dict"]["d"].startswith(
+        "<QuerySet from django.db.models.query at "
+    )
+    assert template_context["none_context"] is None
+    assert template_context["complex_list"][0] == 1
+    assert template_context["complex_list"][1] == 2
+    assert template_context["complex_list"][2] == 3
+    assert template_context["complex_list"][3].startswith(
+        "<QuerySet from django.db.models.query at "
+    )
+
+
+def test_middleware_spans(
+    sentry_init,
+    client,
+    capture_items,
+    render_span_tree,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(middleware_spans=True, signals_spans=False),
+        ],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("event", "span")
+
+    client.get(reverse("message"))
+
+    (message,) = (item.payload for item in items if item.type == "event")
+    assert message["message"] == "hi"
+
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+
+    if DJANGO_VERSION >= (1, 10):
+        EXPECTED_MIDDLEWARE_SPANS = """\
+- sentry.op="http.server": name="/message"
+  - sentry.op="middleware": name="django.contrib.sessions.middleware.SessionMiddleware.__call__"
+    - sentry.op="middleware": name="django.contrib.auth.middleware.AuthenticationMiddleware.__call__"
+      - sentry.op="middleware": name="django.middleware.csrf.CsrfViewMiddleware.__call__"
+        - sentry.op="middleware": name="tests.integrations.django.myapp.settings.TestMiddleware.__call__"
+          - sentry.op="middleware": name="tests.integrations.django.myapp.settings.TestFunctionMiddleware.__call__"
+            - sentry.op="middleware": name="django.middleware.csrf.CsrfViewMiddleware.process_view"
+            - sentry.op="view.render": name="message"\
+"""
+    else:
+        EXPECTED_MIDDLEWARE_SPANS = """\
+- sentry.op="http.server": name="/message"
+  - sentry.op="middleware": name="django.contrib.sessions.middleware.SessionMiddleware.process_request"
+  - sentry.op="middleware": name="django.contrib.auth.middleware.AuthenticationMiddleware.process_request"
+  - sentry.op="middleware": name="tests.integrations.django.myapp.settings.TestMiddleware.process_request"
+  - sentry.op="middleware": name="django.middleware.csrf.CsrfViewMiddleware.process_view"
+  - sentry.op="view.render": name="message"
+  - sentry.op="middleware": name="tests.integrations.django.myapp.settings.TestMiddleware.process_response"
+  - sentry.op="middleware": name="django.middleware.csrf.CsrfViewMiddleware.process_response"
+  - sentry.op="middleware": name="django.contrib.sessions.middleware.SessionMiddleware.process_response"\
+"""
+    assert render_span_tree(spans) == EXPECTED_MIDDLEWARE_SPANS
+
+
+def test_middleware_spans_disabled(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(signals_spans=False),
+        ],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("event", "span")
+
+    client.get(reverse("message"))
+
+    (message,) = (item.payload for item in items if item.type == "event")
+
+    assert message["message"] == "hi"
+
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+    assert len(spans) == 1
+
+
+def test_signals_spans(
+    sentry_init,
+    client,
+    capture_items,
+    render_span_tree,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(middleware_spans=False),
+        ],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("event", "span")
+
+    client.get(reverse("message"))
+
+    (message,) = (item.payload for item in items if item.type == "event")
+
+    assert message["message"] == "hi"
+
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+    assert (
+        render_span_tree(spans)
+        == """\
+- sentry.op="http.server": name="/message"
+  - sentry.op="function": name="django.db.reset_queries"
+  - sentry.op="function": name="django.db.close_old_connections"\
+"""
+    )
+
+    assert spans[0]["attributes"][ATTRIBUTE.SENTRY_OP] == OP.FUNCTION
+    assert spans[0]["name"] == "django.db.reset_queries"
+
+    assert spans[1]["attributes"][ATTRIBUTE.SENTRY_OP] == OP.FUNCTION
+    assert spans[1]["name"] == "django.db.close_old_connections"
+
+
+def test_signals_spans_disabled(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(middleware_spans=False, signals_spans=False),
+        ],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("event", "span")
+
+    client.get(reverse("message"))
+
+    bugtracking.flush()
+    (message,) = (item.payload for item in items if item.type == "event")
+
+    assert message["message"] == "hi"
+
+    bugtracking.flush()
+    spans = [item.payload for item in items if item.type == "span"]
+    assert len(spans) == 1
+
+
+def test_signals_spans_filtering(
+    sentry_init,
+    client,
+    capture_items,
+    render_span_tree,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(
+                middleware_spans=False,
+                signals_denylist=[
+                    myapp_custom_signal_silenced,
+                ],
+            ),
+        ],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("span")
+
+    client.get(reverse("send_myapp_custom_signal"))
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+    assert (
+        render_span_tree(spans)
+        == """\
+- sentry.op="http.server": name="/send-myapp-custom-signal"
+  - sentry.op="function": name="django.db.reset_queries"
+  - sentry.op="function": name="django.db.close_old_connections"
+  - sentry.op="function": name="tests.integrations.django.myapp.signals.signal_handler"\
+"""
+    )
+
+    assert spans[0]["attributes"][ATTRIBUTE.SENTRY_OP] == OP.FUNCTION
+    assert spans[0]["name"] == "django.db.reset_queries"
+
+    assert spans[1]["attributes"][ATTRIBUTE.SENTRY_OP] == OP.FUNCTION
+    assert spans[1]["name"] == "django.db.close_old_connections"
+
+    assert spans[2]["attributes"][ATTRIBUTE.SENTRY_OP] == OP.FUNCTION
+    assert spans[2]["name"] == "tests.integrations.django.myapp.signals.signal_handler"
+
+
+def test_csrf(sentry_init, client):
+    """
+    Assert that CSRF view decorator works even with the view wrapped in our own
+    callable.
+    """
+
+    sentry_init(integrations=[DjangoIntegration()])
+
+    content, status, _headers = unpack_werkzeug_response(
+        client.post(reverse("csrf_hello_not_exempt"))
+    )
+    assert status.lower() == "403 forbidden"
+
+    content, status, _headers = unpack_werkzeug_response(
+        client.post(reverse("sentryclass_csrf"))
+    )
+    assert status.lower() == "403 forbidden"
+
+    content, status, _headers = unpack_werkzeug_response(
+        client.post(reverse("sentryclass"))
+    )
+    assert status.lower() == "200 ok"
+    assert content == b"ok"
+
+    content, status, _headers = unpack_werkzeug_response(
+        client.post(reverse("classbased"))
+    )
+    assert status.lower() == "200 ok"
+    assert content == b"ok"
+
+    content, status, _headers = unpack_werkzeug_response(
+        client.post(reverse("message"))
+    )
+    assert status.lower() == "200 ok"
+    assert content == b"ok"
+
+
+@pytest.mark.parametrize("middleware_spans", [False, True])
+def test_custom_urlconf_middleware(
+    settings,
+    sentry_init,
+    client,
+    capture_items,
+    render_span_tree,
+    middleware_spans,
+):
+    """
+    Some middlewares (for instance in django-tenants) overwrite request.urlconf.
+    Test that the resolver picks up the correct urlconf for transaction naming.
+    """
+    urlconf = "tests.integrations.django.myapp.middleware.custom_urlconf_middleware"
+    settings.ROOT_URLCONF = ""
+    settings.MIDDLEWARE.insert(0, urlconf)
+    client.application.load_middleware()
+
+    sentry_init(
+        integrations=[DjangoIntegration(middleware_spans=middleware_spans)],
+        traces_sample_rate=1.0,
+    )
+
+    items = capture_items("event", "span")
+
+    try:
+        content, status, _headers = unpack_werkzeug_response(client.get("/custom/ok"))
+        assert status.lower() == "200 ok"
+        assert content == b"custom ok"
+
+        bugtracking.flush()
+        spans = [item.payload for item in items if item.type == "span"]
+
+        if middleware_spans:
+            assert spans[10]["name"] == "/custom/ok"
+            assert "custom_urlconf_middleware" in render_span_tree(spans)
+        else:
+            assert spans[2]["name"] == "/custom/ok"
+
+        _content, status, _headers = unpack_werkzeug_response(client.get("/custom/exc"))
+        assert status.lower() == "500 internal server error"
+
+        (error_event,) = (item.payload for item in items if item.type == "event")
+        assert error_event["transaction"] == "/custom/exc"
+        assert error_event["exception"]["values"][-1]["mechanism"]["type"] == "django"
+
+        bugtracking.flush()
+        spans = [item.payload for item in items if item.type == "span"]
+
+        if middleware_spans:
+            assert spans[22]["name"] == "/custom/exc"
+            assert "custom_urlconf_middleware" in render_span_tree(spans)
+        else:
+            assert spans[6]["name"] == "/custom/exc"
+    finally:
+        settings.MIDDLEWARE.pop(0)
+        client.application.load_middleware()
+
+
+def test_get_receiver_name():
+    def dummy(a, b):
+        return a + b
+
+    name = _get_receiver_name(dummy)
+
+    assert (
+        name
+        == "tests.integrations.django.test_basic.test_get_receiver_name.<locals>.dummy"
+    )
+
+    a_partial = partial(dummy)
+    name = _get_receiver_name(a_partial)
+    if PY310:
+        assert name == "functools.partial(<function " + a_partial.func.__name__ + ">)"
+    else:
+        assert name == "partial(<function " + a_partial.func.__name__ + ">)"
+
+
+def test_span_origin(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(
+                middleware_spans=True,
+                signals_spans=True,
+                cache_spans=True,
+            )
+        ],
+        traces_sample_rate=1.0,
+    )
+    signal_span_found = False
+    items = capture_items("span")
+
+    client.get(reverse("view_with_signal"))
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+
+    assert spans[-1]["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.http.django"
+
+    for span in spans:
+        assert span["attributes"][ATTRIBUTE.SENTRY_ORIGIN] == "auto.http.django"
+        if span["attributes"][ATTRIBUTE.SENTRY_OP] == OP.FUNCTION:
+            signal_span_found = True
+
+    assert signal_span_found
+
+
+def test_transaction_http_method_default(
+    sentry_init,
+    client,
+    capture_items,
+):
+    """
+    By default OPTIONS and HEAD requests do not create a transaction.
+    """
+    sentry_init(
+        integrations=[DjangoIntegration()],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("span")
+
+    client.get("/nomessage")
+    client.options("/nomessage")
+    client.head("/nomessage")
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+
+    assert spans[2]["attributes"][ATTRIBUTE.HTTP_REQUEST_METHOD] == "GET"
+
+
+def test_transaction_http_method_custom(
+    sentry_init,
+    client,
+    capture_items,
+):
+    sentry_init(
+        integrations=[
+            DjangoIntegration(
+                http_methods_to_capture=(
+                    "OPTIONS",
+                    "head",
+                ),  # capitalization does not matter
+            )
+        ],
+        traces_sample_rate=1.0,
+    )
+    items = capture_items("span")
+
+    client.get("/nomessage")
+    client.options("/nomessage")
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+
+    assert spans[2]["attributes"][ATTRIBUTE.HTTP_REQUEST_METHOD] == "OPTIONS"
+
+    client.head("/nomessage")
+
+    bugtracking.flush()
+    spans = [item.payload for item in items]
+
+    assert spans[5]["attributes"][ATTRIBUTE.HTTP_REQUEST_METHOD] == "HEAD"
+
+
+def test_get_frame_name_when_in_lazy_object():
+    allowed_to_init = False
+
+    class SimpleLazyObjectWrapper(SimpleLazyObject):
+        def unproxied_method(self):
+            """
+            For testing purposes. We inject a method on the SimpleLazyObject
+            class so if python is executing this method, we should get
+            this class instead of the wrapped class and avoid evaluating
+            the wrapped object too early.
+            """
+            return inspect.currentframe()
+
+    class GetFrame:
+        def __init__(self):
+            assert allowed_to_init, "GetFrame not permitted to initialize yet"
+
+        def proxied_method(self):
+            """
+            For testing purposes. We add an proxied method on the instance
+            class so if python is executing this method, we should get
+            this class instead of the wrapper class.
+            """
+            return inspect.currentframe()
+
+    instance = SimpleLazyObjectWrapper(lambda: GetFrame())
+
+    assert get_frame_name(instance.unproxied_method()) == (
+        "SimpleLazyObjectWrapper.unproxied_method"
+        if sys.version_info < (3, 11)
+        else "test_get_frame_name_when_in_lazy_object.<locals>.SimpleLazyObjectWrapper.unproxied_method"
+    )
+
+    # Now that we're about to access an instance method on the wrapped class,
+    # we should permit initializing it
+    allowed_to_init = True
+
+    assert get_frame_name(instance.proxied_method()) == (
+        "GetFrame.proxied_method"
+        if sys.version_info < (3, 11)
+        else "test_get_frame_name_when_in_lazy_object.<locals>.GetFrame.proxied_method"
+    )

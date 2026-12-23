@@ -1,0 +1,427 @@
+import json
+import os
+import shutil
+import time
+import uuid
+
+import pytest
+import ray
+from sentry_conventions.attributes import ATTRIBUTE
+
+import bugtracking
+from bugtracking.consts import OP
+from bugtracking.envelope import Envelope
+from bugtracking.integrations.ray import RayIntegration
+from bugtracking.integrations.stdlib import StdlibIntegration
+from bugtracking.traces import SegmentNameSource
+from tests.conftest import TestTransport
+
+
+@pytest.fixture(autouse=True)
+def shutdown_ray(tmpdir):
+    yield
+    ray.shutdown()
+
+
+class RayTestTransport(TestTransport):
+    def __init__(self):
+        self.envelopes = []
+        super().__init__()
+
+    def capture_envelope(self, envelope: Envelope) -> None:
+        self.envelopes.append(envelope)
+
+
+class RayLoggingTransport(TestTransport):
+    def capture_envelope(self, envelope: Envelope) -> None:
+        print(envelope.serialize().decode("utf-8", "replace"))
+
+
+def setup_sentry_with_logging_transport():
+    setup_sentry(transport=RayLoggingTransport())
+
+
+def setup_sentry(transport=None):
+    bugtracking._span_batcher.SpanBatcher.MAX_BEFORE_FLUSH = 1
+
+    bugtracking.init(
+        integrations=[RayIntegration()],
+        transport=RayTestTransport() if transport is None else transport,
+        traces_sample_rate=1.0,
+    )
+
+
+def read_error_from_log(job_id, ray_temp_dir):
+    # Find the actual session directory that Ray created
+    session_dirs = [d for d in os.listdir(ray_temp_dir) if d.startswith("session_")]
+    if not session_dirs:
+        raise FileNotFoundError(f"No session directory found in {ray_temp_dir}")
+
+    session_dir = os.path.join(ray_temp_dir, session_dirs[0])
+    log_dir = os.path.join(session_dir, "logs")
+
+    if not os.path.exists(log_dir):
+        raise FileNotFoundError(f"No logs directory found at {log_dir}")
+
+    log_file = [
+        f
+        for f in os.listdir(log_dir)
+        if "worker" in f and job_id in f and f.endswith(".out")
+    ][0]
+
+    next_line_is_event_payload = False
+    with open(os.path.join(log_dir, log_file), "r") as file:
+        for line in file:
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                continue
+
+            if next_line_is_event_payload:
+                return payload
+
+            if isinstance(payload, dict) and payload.get("type") == "event":
+                next_line_is_event_payload = True
+
+    return None
+
+
+def _parse_spans_from_log(job_id, ray_temp_dir):
+    # Find the actual session directory that Ray created
+    session_dirs = [d for d in os.listdir(ray_temp_dir) if d.startswith("session_")]
+    if not session_dirs:
+        raise FileNotFoundError(f"No session directory found in {ray_temp_dir}")
+
+    session_dir = os.path.join(ray_temp_dir, session_dirs[0])
+    log_dir = os.path.join(session_dir, "logs")
+
+    if not os.path.exists(log_dir):
+        raise FileNotFoundError(f"No logs directory found at {log_dir}")
+
+    log_files = [
+        f
+        for f in os.listdir(log_dir)
+        if "worker" in f and job_id in f and f.endswith(".out")
+    ]
+    if not log_files:
+        return []
+
+    spans = []
+    next_line_is_span_payload = False
+    with open(os.path.join(log_dir, log_files[0]), "r") as file:
+        for line in file:
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                continue
+            if next_line_is_span_payload:
+                spans.extend(payload["items"])
+                next_line_is_span_payload = False
+                continue
+            if isinstance(payload, dict) and payload.get("type") == "span":
+                next_line_is_span_payload = True
+
+    return spans
+
+
+def read_spans_from_log(job_id, ray_temp_dir, min_spans=1, timeout=10):
+    deadline = time.monotonic() + timeout
+    spans = []
+    while True:
+        try:
+            spans = _parse_spans_from_log(job_id, ray_temp_dir)
+        except FileNotFoundError:
+            spans = []
+        if len(spans) >= min_spans or time.monotonic() >= deadline:
+            return spans
+        time.sleep(0.1)
+
+
+def example_task():
+    with bugtracking.start_span(
+        name="example task step",
+        attributes={
+            ATTRIBUTE.SENTRY_OP: "task",
+        },
+    ):
+        ...
+
+
+# RayIntegration must leave variadic keyword arguments at the end
+def example_task_with_kwargs(**kwargs):
+    with bugtracking.start_span(
+        name="example task step", attributes={ATTRIBUTE.SENTRY_OP: "task"}
+    ):
+        ...
+
+
+@pytest.mark.parametrize(
+    "task_options", [{}, {"num_cpus": 0, "memory": 1024 * 1024 * 10}]
+)
+@pytest.mark.parametrize(
+    "task",
+    [example_task, example_task_with_kwargs],
+)
+def test_tracing_in_ray_tasks(
+    sentry_init,
+    task_options,
+    task,
+):
+    sentry_init(
+        integrations=[RayIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        transport=RayTestTransport(),
+        traces_sample_rate=1.0,
+    )
+
+    # Setup ray task, calling decorator directly instead of @,
+    # to accommodate for test parametrization
+    if task_options:
+        example_task = ray.remote(**task_options)(task)
+    else:
+        example_task = ray.remote(task)
+
+    # Function name shouldn't be overwritten by Sentry wrapper
+    assert (
+        example_task._function_name
+        == f"tests.integrations.ray.test_ray.{task.__name__}"
+    )
+    ray_temp_dir = os.path.join("/tmp", f"ray_test_{uuid.uuid4().hex[:8]}")
+    os.makedirs(ray_temp_dir, exist_ok=True)
+
+    try:
+        ray.init(
+            runtime_env={
+                "worker_process_setup_hook": setup_sentry_with_logging_transport,
+                "working_dir": "./",
+            },
+            _temp_dir=ray_temp_dir,
+        )
+
+        with bugtracking.start_span(
+            name="ray test parent", attributes={ATTRIBUTE.SENTRY_OP: "task"}
+        ):
+            future = example_task.remote()
+            ray.get(future)
+
+        job_id = future.job_id().hex()
+        worker_spans = read_spans_from_log(job_id, ray_temp_dir, min_spans=2)
+    finally:
+        if os.path.exists(ray_temp_dir):
+            shutil.rmtree(ray_temp_dir, ignore_errors=True)
+
+    bugtracking.flush()
+    client_spans = [
+        span
+        for envelope in bugtracking.get_client().transport.envelopes
+        for item in envelope.items
+        for span in item.payload.json["items"]
+    ]
+    assert client_spans[1]["name"] == "ray test parent"
+
+    assert worker_spans[1]["name"] == f"tests.integrations.ray.test_ray.{task.__name__}"
+    assert (
+        worker_spans[1]["attributes"][ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE]["value"]
+        == SegmentNameSource.TASK
+    )
+
+    span = client_spans[0]
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP]["value"] == OP.QUEUE_PUBLISH
+    assert span["attributes"][ATTRIBUTE.SENTRY_ORIGIN]["value"] == "auto.queue.ray"
+    assert span["name"] == f"tests.integrations.ray.test_ray.{task.__name__}"
+    assert span["parent_span_id"] == client_spans[1]["span_id"]
+    assert span["trace_id"] == client_spans[1]["trace_id"]
+
+    span = worker_spans[0]
+    assert span["attributes"][ATTRIBUTE.SENTRY_OP]["value"] == "task"
+    assert span["attributes"][ATTRIBUTE.SENTRY_ORIGIN]["value"] == "manual"
+    assert span["name"] == "example task step"
+    assert span["parent_span_id"] == worker_spans[1]["span_id"]
+    assert span["trace_id"] == worker_spans[1]["trace_id"]
+
+    assert client_spans[1]["trace_id"] == worker_spans[1]["trace_id"]
+
+
+def test_errors_in_ray_tasks(sentry_init):
+    sentry_init(
+        integrations=[RayIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        transport=RayTestTransport(),
+        traces_sample_rate=1.0,
+    )
+
+    ray_temp_dir = os.path.join("/tmp", f"ray_test_{uuid.uuid4().hex[:8]}")
+    os.makedirs(ray_temp_dir, exist_ok=True)
+
+    try:
+        ray.init(
+            runtime_env={
+                "worker_process_setup_hook": setup_sentry_with_logging_transport,
+                "working_dir": "./",
+            },
+            _temp_dir=ray_temp_dir,
+        )
+
+        # Setup ray task
+        @ray.remote
+        def example_task():
+            1 / 0
+
+        with bugtracking.start_span(
+            name="ray test parent", attributes={ATTRIBUTE.SENTRY_OP: "task"}
+        ):
+            with pytest.raises(ZeroDivisionError):
+                future = example_task.remote()
+                ray.get(future)
+
+        job_id = future.job_id().hex()
+        error = read_error_from_log(job_id, ray_temp_dir)
+
+        assert error["level"] == "error"
+        assert (
+            error["transaction"]
+            == "tests.integrations.ray.test_ray.test_errors_in_ray_tasks.<locals>.example_task"
+        )
+        assert error["exception"]["values"][0]["mechanism"]["type"] == "ray"
+        assert not error["exception"]["values"][0]["mechanism"]["handled"]
+
+    finally:
+        if os.path.exists(ray_temp_dir):
+            shutil.rmtree(ray_temp_dir, ignore_errors=True)
+
+
+# Arbitrary keyword argument to test all decorator paths
+@pytest.mark.parametrize("remote_kwargs", [{}, {"namespace": "actors"}])
+def test_tracing_in_ray_actors(
+    sentry_init,
+    remote_kwargs,
+):
+    sentry_init(
+        integrations=[RayIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        transport=RayTestTransport(),
+        traces_sample_rate=1.0,
+    )
+
+    # Setup ray actor
+    if remote_kwargs:
+
+        @ray.remote(**remote_kwargs)
+        class Counter:
+            def __init__(self):
+                self.n = 0
+
+            def increment(self):
+                with bugtracking.start_span(
+                    name="example actor execution",
+                    attributes={ATTRIBUTE.SENTRY_OP: "task"},
+                ):
+                    self.n += 1
+    else:
+
+        @ray.remote
+        class Counter:
+            def __init__(self):
+                self.n = 0
+
+            def increment(self):
+                with bugtracking.start_span(
+                    name="example actor execution",
+                    attributes={ATTRIBUTE.SENTRY_OP: "task"},
+                ):
+                    self.n += 1
+
+    ray_temp_dir = os.path.join("/tmp", f"ray_test_{uuid.uuid4().hex[:8]}")
+    os.makedirs(ray_temp_dir, exist_ok=True)
+
+    try:
+        ray.init(
+            runtime_env={
+                "worker_process_setup_hook": setup_sentry_with_logging_transport,
+                "working_dir": "./",
+            },
+            _temp_dir=ray_temp_dir,
+        )
+
+        with bugtracking.start_span(
+            name="ray test parent", attributes={ATTRIBUTE.SENTRY_OP: "task"}
+        ):
+            counter = Counter.remote()
+            future = counter.increment.remote()
+            ray.get(future)
+
+        job_id = future.job_id().hex()
+        worker_spans = read_spans_from_log(job_id, ray_temp_dir)
+    finally:
+        if os.path.exists(ray_temp_dir):
+            shutil.rmtree(ray_temp_dir, ignore_errors=True)
+
+    bugtracking.flush()
+    client_spans = [
+        span
+        for envelope in bugtracking.get_client().transport.envelopes
+        for item in envelope.items
+        for span in item.payload.json["items"]
+    ]
+
+    # Spans for submitting the actor task are not created (actors are not supported yet)
+    # Only the manual "example actor execution" span is recorded.
+    assert len(client_spans) == 1
+
+    # Spans are not yet created when executing ray actors (actors are not supported yet)
+    # Only the manual "example actor execution" span is recorded.
+    assert len(worker_spans) == 1
+
+
+def test_errors_in_ray_actors(sentry_init):
+    sentry_init(
+        integrations=[RayIntegration()],
+        disabled_integrations=[StdlibIntegration],
+        transport=RayLoggingTransport(),
+        traces_sample_rate=1.0,
+    )
+
+    ray_temp_dir = os.path.join("/tmp", f"ray_test_{uuid.uuid4().hex[:8]}")
+    os.makedirs(ray_temp_dir, exist_ok=True)
+
+    try:
+        ray.init(
+            runtime_env={
+                "worker_process_setup_hook": setup_sentry_with_logging_transport,
+                "working_dir": "./",
+            },
+            _temp_dir=ray_temp_dir,
+        )
+
+        # Setup ray actor
+        @ray.remote
+        class Counter:
+            def __init__(self):
+                self.n = 0
+
+            def increment(self):
+                with bugtracking.start_span(
+                    name="example actor execution",
+                    attributes={ATTRIBUTE.SENTRY_OP: "task"},
+                ):
+                    1 / 0
+
+                return bugtracking.get_client().transport.envelopes
+
+        with bugtracking.start_span(
+            name="ray test parent", attributes={ATTRIBUTE.SENTRY_OP: "task"}
+        ):
+            with pytest.raises(ZeroDivisionError):
+                counter = Counter.remote()
+                future = counter.increment.remote()
+                ray.get(future)
+
+        job_id = future.job_id().hex()
+        error = read_error_from_log(job_id, ray_temp_dir)
+
+        # We do not capture errors in ray actors yet
+        assert error is None
+
+    finally:
+        if os.path.exists(ray_temp_dir):
+            shutil.rmtree(ray_temp_dir, ignore_errors=True)
