@@ -1,7 +1,7 @@
 """Convert Sentry protocol events into the AppRadar `POST /api/v1/ingest` payload.
 
-The limits mirror the backend's `services.DefaultIngestLimits()`; the backend
-rejects (413) rather than truncates, so payloads are trimmed here.
+The limits mirror the backend's `services.DefaultIngestLimits()`. Payloads are
+trimmed here so the SDK decides what is dropped from an oversize event.
 """
 
 import json
@@ -36,6 +36,27 @@ _FRAME_KEYS = (
 
 _OPAQUE_FIELDS = ("request", "user", "runtime", "extra")
 
+SDK_NAME = "ciplnew.bugtracking.python"
+
+# Integrations that name a web framework. `starlette` is listed after `fastapi`
+# because FastAPI apps have both active.
+_WEB_FRAMEWORKS = (
+    "django",
+    "flask",
+    "fastapi",
+    "starlette",
+    "quart",
+    "bottle",
+    "falcon",
+    "sanic",
+    "litestar",
+    "starlite",
+    "pyramid",
+    "tornado",
+    "aiohttp",
+    "chalice",
+)
+
 
 def event_to_ingest(event: "Event") -> "Dict[str, Any]":
     exc = _last_exception(event)
@@ -61,11 +82,13 @@ def event_to_ingest(event: "Event") -> "Dict[str, Any]":
         breadcrumbs = breadcrumbs.get("values")
 
     sdk = event.get("sdk") or {}
+    framework = _framework(event, exc)
     payload: "Dict[str, Any]" = {
         "event_id": event.get("event_id"),
         "level": event.get("level") or "error",
         "environment": event.get("environment"),
         "platform": event.get("platform") or "python",
+        "framework": framework,
         "release": event.get("release"),
         "culprit": event.get("culprit") or event.get("transaction"),
         "timestamp": event.get("timestamp"),
@@ -79,7 +102,12 @@ def event_to_ingest(event: "Event") -> "Dict[str, Any]":
         "runtime": (event.get("contexts") or {}).get("runtime"),
         "tags": _limit_tags(event.get("tags")),
         "extra": event.get("extra"),
-        "sdk": {"name": sdk.get("name"), "version": sdk.get("version")},
+        # Named after the framework the event came from, not after whichever
+        # framework packages happen to be installed.
+        "sdk": {
+            "name": "%s.%s" % (SDK_NAME, framework) if framework else SDK_NAME,
+            "version": sdk.get("version"),
+        },
     }
 
     for field in _OPAQUE_FIELDS:
@@ -114,6 +142,31 @@ def _frames(exc: "Dict[str, Any]") -> "List[Dict[str, Any]]":
     # AppRadar expects the crash site first (it blames the first in-app frame).
     out.reverse()
     return out
+
+
+def _framework(event: "Event", exc: "Dict[str, Any]") -> "Optional[str]":
+    """Name the web framework this event came from, or None.
+
+    An integration is active whenever its package is importable, so the list of
+    active integrations alone would tag a plain script as "flask" just because
+    Flask is installed. The exception's mechanism says which integration caught
+    the error; without one, a framework is only named for an event that carries
+    request data and when a single framework is active.
+    """
+    active = (event.get("sdk") or {}).get("integrations") or []
+    frameworks = [name for name in _WEB_FRAMEWORKS if name in active]
+    if "fastapi" in frameworks and "starlette" in frameworks:
+        frameworks.remove("starlette")
+
+    mechanism = (exc.get("mechanism") or {}).get("type")
+    if mechanism == "starlette" and "fastapi" in active:
+        return "fastapi"
+    if mechanism in _WEB_FRAMEWORKS:
+        return mechanism
+
+    if event.get("request") and len(frameworks) == 1:
+        return frameworks[0]
+    return None
 
 
 def _message(event: "Event") -> str:

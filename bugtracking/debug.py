@@ -22,7 +22,7 @@ def init_debug_support() -> None:
 
 def configure_logger() -> None:
     _handler = logging.StreamHandler(sys.stderr)
-    _handler.setFormatter(logging.Formatter(" [sentry] %(levelname)s: %(message)s"))
+    _handler.setFormatter(logging.Formatter(" [bugtracking] %(levelname)s: %(message)s"))
     logger.addHandler(_handler)
     logger.setLevel(logging.DEBUG)
     logger.addFilter(_DebugFilter())

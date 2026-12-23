@@ -75,7 +75,7 @@ def patch_loop_close() -> None:
 
             await client.close_async()
         except Exception:
-            logger.warning("Sentry flush failed during loop shutdown", exc_info=True)
+            logger.warning("Bug tracking flush failed during loop shutdown", exc_info=True)
 
     orig_close = loop.close
 

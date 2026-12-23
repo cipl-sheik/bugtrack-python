@@ -1,13 +1,8 @@
-import inspect
 import re
 from typing import TYPE_CHECKING
 
 import bugtracking
-from bugtracking._agent_hint import (
-    register_coding_agent_hint_exit_hook,
-    show_coding_agent_hint,
-)
-from bugtracking.utils import capture_internal_exceptions, logger, parse_version
+from bugtracking.utils import logger, parse_version
 
 if TYPE_CHECKING:
     from typing import Any, Optional
@@ -24,8 +19,8 @@ def _check_version_deprecations() -> None:
         )
         if gevent_version < (20, 9):
             logger.warning(
-                "sentry-sdk 3.x supports gevent 20.9.0 or newer. "
-                "Please upgrade gevent or downgrade to sentry-sdk 2.x."
+                "ciplnew-bugtracking supports gevent 20.9.0 or newer. "
+                "Please upgrade gevent."
             )
     except Exception:
         pass
@@ -36,8 +31,8 @@ def _check_version_deprecations() -> None:
         greenlet_version = parse_version(greenlet.__version__)
         if greenlet_version is not None and greenlet_version < (0, 4, 17):
             logger.warning(
-                "sentry-sdk 3.x supports greenlet 0.4.17 or newer. "
-                "Please upgrade greenlet or downgrade to sentry-sdk 2.x."
+                "ciplnew-bugtracking supports greenlet 0.4.17 or newer. "
+                "Please upgrade greenlet."
             )
     except Exception:
         pass
@@ -48,15 +43,8 @@ def _init(*args: "Optional[str]", **kwargs: "Any") -> None:
 
     This takes the same arguments as the client constructor.
     """
-    with capture_internal_exceptions():
-        register_coding_agent_hint_exit_hook()
     client = bugtracking.Client(*args, **kwargs)
     bugtracking.get_global_scope().set_client(client)
-    with capture_internal_exceptions():
-        # The frame that called bugtracking.init(). None on Pythons without frames.
-        frame = inspect.currentframe()
-        if frame is not None and frame.f_back is not None:
-            show_coding_agent_hint(client, frame.f_back)
     _check_version_deprecations()
 
 

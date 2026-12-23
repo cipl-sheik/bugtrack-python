@@ -20,7 +20,7 @@ def default_callback(pending: int, timeout: int) -> None:
     def echo(msg: str) -> None:
         sys.stderr.write(msg + "\n")
 
-    echo("Sentry is attempting to send %i pending events" % pending)
+    echo("AppRadar bug tracking is attempting to send %i pending events" % pending)
     echo("Waiting up to %s seconds" % timeout)
     echo("Press Ctrl-%s to quit" % (os.name == "nt" and "Break" or "C"))
     sys.stderr.flush()

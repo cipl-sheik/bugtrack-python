@@ -6,6 +6,7 @@ import logging
 import os
 import socket
 import ssl
+import sys
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -216,6 +217,7 @@ class HttpTransportCore(Transport):
             defaultdict(int)
         )
         self._last_client_report_sent = time.time()
+        self._auth_failure_reported = False
 
         self._pool = self._make_pool()
 
@@ -337,6 +339,16 @@ class HttpTransportCore(Transport):
         envelope: "Optional[Envelope]",
     ) -> None:
         self._update_rate_limits(response)
+
+        if response.status in (401, 403) and not self._auth_failure_reported:
+            # A wrong or revoked key means nothing is reported at all, so say it
+            # once on stderr even when debug logging is off.
+            self._auth_failure_reported = True
+            sys.stderr.write(
+                "[bugtracking] AppRadar rejected the API key (HTTP %s). "
+                "No errors are being reported. Check BUGTRACK_KEY / BUGTRACK_DSN.\n"
+                % response.status
+            )
 
         if response.status == 415 and self._compression_algo in ("zstd", "br"):
             # Relay versions before 24.10.0 reject zstd. Switch to gzip, which every
