@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Awaitable, Callable, TypeVar
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -68,7 +68,7 @@ def _wrap_execute(f: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]
         # duration of executemany, which may call execute multiple times
         # in a loop (non-INSERT fallback). Only _wrap_executemany's
         # finally block should clear it.
-        if getattr(cursor, "_sentry_skip_next_execute", False):
+        if getattr(cursor, "_bugtrack_skip_next_execute", False):
             return await f(*args, **kwargs)
 
         query = args[1] if len(args) > 1 else kwargs.get("query", "")
@@ -140,7 +140,7 @@ def _wrap_executemany(f: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable
                 db_attributes = _get_connect_data(conn, use_streaming_keys=True)
 
         # Prevent double-recording: _do_execute_many calls self.execute internally
-        cursor._sentry_skip_next_execute = True
+        cursor._bugtrack_skip_next_execute = True
         try:
             with record_sql_queries(
                 cursor=None,
@@ -162,7 +162,7 @@ def _wrap_executemany(f: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable
 
             return res
         finally:
-            cursor._sentry_skip_next_execute = False
+            cursor._bugtrack_skip_next_execute = False
 
     return _inner
 
@@ -191,8 +191,8 @@ def _wrap_connect(f: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]
             return await f(self)
 
         span_attributes: dict[str, Any] = {
-            ATTRIBUTE.SENTRY_OP: OP.DB,
-            ATTRIBUTE.SENTRY_ORIGIN: AioMySQLIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.DB,
+            ATTRIBUTE.BUGTRACK_ORIGIN: AioMySQLIntegration.origin,
         } | breadcrumb_data
 
         with bugtracking.start_span(name="connect", attributes=span_attributes):

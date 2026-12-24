@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 if TYPE_CHECKING:
     from typing import Union
@@ -22,7 +22,7 @@ def _set_usage_data(
     RunUsage (agent run) objects from pydantic_ai.
 
     Args:
-        span: The Sentry span to set data on.
+        span: The AppRadar span to set data on.
         usage: RequestUsage or RunUsage object containing token usage information.
     """
     if usage is None:

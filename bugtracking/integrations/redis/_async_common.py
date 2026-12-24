@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -38,12 +38,12 @@ def patch_redis_async_pipeline(
     get_db_attributes_fn: "Callable[[Any], Attributes]",
 ) -> None:
     old_execute = pipeline_cls.execute
-    if getattr(old_execute, "_sentry_patched", False):
+    if getattr(old_execute, "_bugtrack_patched", False):
         return
 
     from bugtracking.integrations.redis import RedisIntegration  # noqa: PLC0415
 
-    async def _sentry_execute(self: "Any", *args: "Any", **kwargs: "Any") -> "Any":
+    async def _bugtrack_execute(self: "Any", *args: "Any", **kwargs: "Any") -> "Any":
         client = bugtracking.get_client()
         if client.get_integration(RedisIntegration) is None:
             return await old_execute(self, *args, **kwargs)
@@ -69,16 +69,16 @@ def patch_redis_async_pipeline(
             name="redis.pipeline.execute",
             attributes={
                 **db_attributes,
-                ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
-                ATTRIBUTE.SENTRY_OP: OP.DB_QUERY,
+                ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.DB_QUERY,
             },
         )
 
         with span:
             return await old_execute(self, *args, **kwargs)
 
-    _sentry_execute._sentry_patched = True  # type: ignore[attr-defined]
-    pipeline_cls.execute = _sentry_execute  # type: ignore
+    _bugtrack_execute._bugtrack_patched = True  # type: ignore[attr-defined]
+    pipeline_cls.execute = _bugtrack_execute  # type: ignore
 
 
 def patch_redis_async_client(
@@ -87,12 +87,12 @@ def patch_redis_async_client(
     get_db_attributes_fn: "Callable[[Any], Attributes]",
 ) -> None:
     old_execute_command = cls.execute_command
-    if getattr(old_execute_command, "_sentry_patched", False):
+    if getattr(old_execute_command, "_bugtrack_patched", False):
         return
 
     from bugtracking.integrations.redis import RedisIntegration  # noqa: PLC0415
 
-    async def _sentry_execute_command(
+    async def _bugtrack_execute_command(
         self: "Any", name: str, *args: "Any", **kwargs: "Any"
     ) -> "Any":
         client = bugtracking.get_client()
@@ -144,8 +144,8 @@ def patch_redis_async_client(
             cache_span = bugtracking.start_span(
                 name=cache_properties["description"],
                 attributes={
-                    ATTRIBUTE.SENTRY_OP: cache_properties["op"],
-                    ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+                    ATTRIBUTE.BUGTRACK_OP: cache_properties["op"],
+                    ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
                     **additional_cache_span_attributes,
                 },
             )
@@ -162,8 +162,8 @@ def patch_redis_async_client(
         db_span = bugtracking.start_span(
             name=db_properties["description"],
             attributes={
-                ATTRIBUTE.SENTRY_OP: db_properties["op"],
-                ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: db_properties["op"],
+                ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
                 **additional_db_span_attributes,
             },
         )
@@ -181,5 +181,5 @@ def patch_redis_async_client(
             if cache_span:
                 cache_span.end()
 
-    _sentry_execute_command._sentry_patched = True  # type: ignore[attr-defined]
-    cls.execute_command = _sentry_execute_command  # type: ignore
+    _bugtrack_execute_command._bugtrack_patched = True  # type: ignore[attr-defined]
+    cls.execute_command = _bugtrack_execute_command  # type: ignore

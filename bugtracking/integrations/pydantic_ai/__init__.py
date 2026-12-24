@@ -69,7 +69,7 @@ def register_hooks(hooks: "Hooks") -> None:
             return response
 
     @hooks.on.tool_validate_error
-    async def sentry_on_tool_validate_error(
+    async def bugtrack_on_tool_validate_error(
         ctx: "RunContext[Any]",
         *,
         call: "ToolCallPart",
@@ -87,7 +87,7 @@ def register_hooks(hooks: "Hooks") -> None:
         raise error
 
     @hooks.on.tool_execute
-    async def sentry_wrap_tool_execute(
+    async def bugtrack_wrap_tool_execute(
         ctx: "RunContext[Any]",
         *,
         call: "ToolCallPart",
@@ -119,7 +119,7 @@ def register_hooks(hooks: "Hooks") -> None:
                 reraise(*exc_info)
 
     @hooks.on.run
-    async def sentry_wrap_run(
+    async def bugtrack_wrap_run(
         ctx: "RunContext[Any]",
         *,
         handler: "WrapRunHandler",
@@ -182,7 +182,7 @@ class PydanticAIIntegration(Integration):
         """
         Set up the pydantic-ai integration.
 
-        This patches the key methods in pydantic-ai to create Sentry spans for:
+        This patches the key methods in pydantic-ai to create AppRadar spans for:
         - Agent invocations (Agent.run methods)
         - Model requests (AI client calls)
         - Tool executions

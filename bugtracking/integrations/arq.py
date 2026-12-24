@@ -2,7 +2,7 @@ import sys
 import time
 from functools import wraps
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -91,7 +91,7 @@ def patch_enqueue_job() -> None:
     old_enqueue_job = ArqRedis.enqueue_job
     original_kwdefaults = old_enqueue_job.__kwdefaults__
 
-    async def _sentry_enqueue_job(
+    async def _bugtrack_enqueue_job(
         self: "ArqRedis", function: str, *args: "Any", **kwargs: "Any"
     ) -> "Optional[Job]":
         client = bugtracking.get_client()
@@ -104,20 +104,20 @@ def patch_enqueue_job() -> None:
         with bugtracking.start_span(
             name=function,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.QUEUE_PUBLISH,
-                ATTRIBUTE.SENTRY_ORIGIN: ArqIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PUBLISH,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ArqIntegration.origin,
             },
         ):
             return await old_enqueue_job(self, function, *args, **kwargs)
 
-    _sentry_enqueue_job.__kwdefaults__ = original_kwdefaults
-    ArqRedis.enqueue_job = _sentry_enqueue_job
+    _bugtrack_enqueue_job.__kwdefaults__ = original_kwdefaults
+    ArqRedis.enqueue_job = _bugtrack_enqueue_job
 
 
 def patch_run_job() -> None:
     old_run_job = Worker.run_job
 
-    async def _sentry_run_job(self: "Worker", job_id: str, score: int) -> None:
+    async def _bugtrack_run_job(self: "Worker", job_id: str, score: int) -> None:
         client = bugtracking.get_client()
         if client.get_integration(ArqIntegration) is None:
             return await old_run_job(self, job_id, score)
@@ -127,9 +127,9 @@ def patch_run_job() -> None:
             scope.clear_breadcrumbs()
 
             attributes: "Attributes" = {
-                ATTRIBUTE.SENTRY_OP: OP.QUEUE_PROCESS,
-                ATTRIBUTE.SENTRY_ORIGIN: ArqIntegration.origin,
-                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK,
+                ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PROCESS,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ArqIntegration.origin,
+                ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK,
                 ATTRIBUTE.MESSAGING_MESSAGE_ID: job_id,
             }
             if self.queue_name is not None:
@@ -142,7 +142,7 @@ def patch_run_job() -> None:
             ):
                 return await old_run_job(self, job_id, score)
 
-    Worker.run_job = _sentry_run_job
+    Worker.run_job = _bugtrack_run_job
 
 
 def _capture_exception(exc_info: "ExcInfo") -> None:
@@ -185,7 +185,7 @@ def _make_event_processor(
 
 def _wrap_coroutine(name: str, coroutine: "WorkerCoroutine") -> "WorkerCoroutine":
     @wraps(coroutine)
-    async def _sentry_coroutine(
+    async def _bugtrack_coroutine(
         ctx: "Dict[Any, Any]", *args: "Any", **kwargs: "Any"
     ) -> "Any":
         client = bugtracking.get_client()
@@ -213,14 +213,14 @@ def _wrap_coroutine(name: str, coroutine: "WorkerCoroutine") -> "WorkerCoroutine
 
         return result
 
-    return _sentry_coroutine
+    return _bugtrack_coroutine
 
 
 def patch_create_worker() -> None:
     old_create_worker = arq.worker.create_worker
 
     @ensure_integration_enabled(ArqIntegration, old_create_worker)
-    def _sentry_create_worker(*args: "Any", **kwargs: "Any") -> "Worker":
+    def _bugtrack_create_worker(*args: "Any", **kwargs: "Any") -> "Worker":
         settings_cls = args[0] if args else kwargs.get("settings_cls")
 
         if isinstance(settings_cls, dict):
@@ -265,7 +265,7 @@ def patch_create_worker() -> None:
 
         return worker
 
-    arq.worker.create_worker = _sentry_create_worker
+    arq.worker.create_worker = _bugtrack_create_worker
 
 
 def _get_arq_function(func: "Union[str, Function, WorkerCoroutine]") -> "Function":
@@ -285,11 +285,11 @@ def _monitor_cron_job(
     integration: "ArqIntegration", cron_job: "CronJob", worker: "Worker"
 ) -> None:
     # Each create_worker call wraps the coroutine again.
-    if getattr(cron_job, "_sentry_monitored", False):
+    if getattr(cron_job, "_bugtrack_monitored", False):
         return
-    cron_job._sentry_monitored = True
+    cron_job._bugtrack_monitored = True
 
-    if getattr(cron_job.coroutine, "_sentry_monitored", False):
+    if getattr(cron_job.coroutine, "_bugtrack_monitored", False):
         return
 
     # arq names cron jobs "cron:<function name>" by default.
@@ -303,20 +303,20 @@ def _monitor_cron_job(
     if monitor_config is None:
         logger.debug(
             "Not monitoring arq cron job %r: its schedule can't be expressed "
-            "as a Sentry Crons schedule.",
+            "as a AppRadar Crons schedule.",
             cron_job.name,
         )
         return
 
     coroutine = cron_job.coroutine
 
-    async def _sentry_cron_coroutine(
+    async def _bugtrack_cron_coroutine(
         ctx: "Dict[Any, Any]", *args: "Any", **kwargs: "Any"
     ) -> "Any":
         with monitor(monitor_slug=monitor_slug, monitor_config=monitor_config):
             return await coroutine(ctx, *args, **kwargs)
 
-    cron_job.coroutine = _sentry_cron_coroutine
+    cron_job.coroutine = _bugtrack_cron_coroutine
 
 
 def _get_crontab_field(value: "Any", offset: int = 0) -> "Optional[str]":
@@ -334,7 +334,7 @@ def _get_crontab_field(value: "Any", offset: int = 0) -> "Optional[str]":
 
 
 def _get_crontab(cron_job: "CronJob") -> "Optional[str]":
-    # Sentry crontabs have minute resolution.
+    # AppRadar crontabs have minute resolution.
     if cron_job.second not in (0, {0}, [0], (0,)):
         return None
 

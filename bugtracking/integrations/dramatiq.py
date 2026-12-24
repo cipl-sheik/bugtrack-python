@@ -1,7 +1,7 @@
 import json
 from typing import TypeVar
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.api import get_baggage, get_traceparent
@@ -10,7 +10,7 @@ from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_v
 from bugtracking.integrations._wsgi_common import request_body_within_bounds
 from bugtracking.traces import (
     BAGGAGE_HEADER_NAME,
-    SENTRY_TRACE_HEADER_NAME,
+    BUGTRACK_TRACE_HEADER_NAME,
     SegmentNameSource,
 )
 from bugtracking.utils import (
@@ -41,13 +41,13 @@ if TYPE_CHECKING:
 
 class DramatiqIntegration(Integration):
     """
-    Dramatiq integration for Sentry
+    Dramatiq integration for AppRadar
 
     Please make sure that you call `bugtracking.init` *before* initializing
     your broker, as it monkey patches `Broker.__init__`.
 
     This integration was originally developed and maintained
-    by https://github.com/jacobsvante and later donated to the Sentry
+    by https://github.com/jacobsvante and later donated to the AppRadar
     project.
     """
 
@@ -65,7 +65,7 @@ class DramatiqIntegration(Integration):
 def _patch_dramatiq_broker() -> None:
     original_broker__init__ = Broker.__init__
 
-    def sentry_patched_broker__init__(
+    def bugtrack_patched_broker__init__(
         self: "Broker", *args: "Any", **kw: "Any"
     ) -> None:
         integration = bugtracking.get_client().get_integration(DramatiqIntegration)
@@ -88,25 +88,25 @@ def _patch_dramatiq_broker() -> None:
             middleware = list(middleware)
 
         if integration is not None:
-            middleware = [m for m in middleware if not isinstance(m, SentryMiddleware)]
-            middleware.insert(0, SentryMiddleware())
+            middleware = [m for m in middleware if not isinstance(m, DramatiqMiddleware)]
+            middleware.insert(0, DramatiqMiddleware())
 
         kw["middleware"] = middleware
         original_broker__init__(self, *args, **kw)
 
-    Broker.__init__ = sentry_patched_broker__init__
+    Broker.__init__ = bugtrack_patched_broker__init__
 
 
-class SentryMiddleware(Middleware):  # type: ignore[misc]
+class DramatiqMiddleware(Middleware):  # type: ignore[misc]
     """
     A Dramatiq middleware that automatically captures and sends
-    exceptions to Sentry.
+    exceptions to AppRadar.
 
     This is automatically added to every instantiated broker via the
     DramatiqIntegration.
     """
 
-    SENTRY_HEADERS_NAME = "_sentry_headers"
+    BUGTRACK_HEADERS_NAME = "_bugtrack_headers"
 
     def before_enqueue(
         self, broker: "Broker", message: "Message[R]", delay: int
@@ -115,9 +115,9 @@ class SentryMiddleware(Middleware):  # type: ignore[misc]
         if integration is None:
             return
 
-        message.options[self.SENTRY_HEADERS_NAME] = {
+        message.options[self.BUGTRACK_HEADERS_NAME] = {
             BAGGAGE_HEADER_NAME: get_baggage(),
-            SENTRY_TRACE_HEADER_NAME: get_traceparent(),
+            BUGTRACK_TRACE_HEADER_NAME: get_traceparent(),
         }
 
     def before_process_message(self, broker: "Broker", message: "Message[R]") -> None:
@@ -132,25 +132,25 @@ class SentryMiddleware(Middleware):  # type: ignore[misc]
         scope.set_extra("dramatiq_message_id", message.message_id)
         scope.add_event_processor(_make_message_event_processor(message, integration))
 
-        sentry_headers = message.options.get(self.SENTRY_HEADERS_NAME) or {}
+        bugtrack_headers = message.options.get(self.BUGTRACK_HEADERS_NAME) or {}
         if "retries" in message.options:
             # start new trace in case of retrying
-            sentry_headers = {}
+            bugtrack_headers = {}
 
         scope.set_transaction_name(message.actor_name, source=SegmentNameSource.TASK)
 
-        bugtracking.continue_trace(sentry_headers)
+        bugtracking.continue_trace(bugtrack_headers)
         span = bugtracking.start_span(
             name=message.actor_name,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.QUEUE_PROCESS,
-                ATTRIBUTE.SENTRY_ORIGIN: DramatiqIntegration.origin,
-                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK.value,
+                ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PROCESS,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DramatiqIntegration.origin,
+                ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK.value,
                 ATTRIBUTE.MESSAGING_DESTINATION_NAME: message.queue_name,
             },
             parent_span=None,
         )
-        message._sentry_span = span
+        message._bugtrack_span = span
 
     def after_process_message(
         self,
@@ -168,7 +168,7 @@ class SentryMiddleware(Middleware):  # type: ignore[misc]
         throws = message.options.get("throws") or actor.options.get("throws")
 
         scope_manager = message._scope_manager
-        span = getattr(message, "_sentry_span", None)
+        span = getattr(message, "_bugtrack_span", None)
         if span is None:
             return None
 

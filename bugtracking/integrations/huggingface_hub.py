@@ -3,7 +3,7 @@ import sys
 from functools import wraps
 from typing import TYPE_CHECKING, cast
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.ai.utils import set_data_normalized
@@ -91,8 +91,8 @@ def _wrap_huggingface_task(f: "Callable[..., Any]", op: str) -> "Callable[..., A
         span = bugtracking.start_span(
             name=f"{operation_name} {model}",
             attributes={
-                ATTRIBUTE.SENTRY_OP: op,
-                ATTRIBUTE.SENTRY_ORIGIN: HuggingfaceHubIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: op,
+                ATTRIBUTE.BUGTRACK_ORIGIN: HuggingfaceHubIntegration.origin,
             },
         )
 

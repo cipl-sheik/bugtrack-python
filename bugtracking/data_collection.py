@@ -1,9 +1,9 @@
 """
 Data Collection configuration.
 
-Implements the ``data_collection`` client option described in the Sentry SDK
+Implements the ``data_collection`` client option described in the AppRadar SDK
 "Data Collection" spec
-(https://develop.sentry.dev/sdk/foundations/client/data-collection/).
+(https://appradar.colanapps.in/sdk/foundations/client/data-collection/).
 
 ``data_collection`` lets users enable or restrict automatically
 collected data by category (user identity, cookies, HTTP headers, URL query params,
@@ -41,7 +41,7 @@ _DEFAULT_FRAME_CONTEXT_LINES = 5
 
 # Collection modes for key-value data (cookies, headers, URL query params).
 # snake_case (Python-only deviation from the spec's camelCase); never
-# serialized to Sentry.
+# serialized to AppRadar.
 _VALID_KEY_VALUE_COLLECTION_BEHAVIOUR_MODES = ("off", "denylist", "allowlist")
 
 # Values of keys that contain any of

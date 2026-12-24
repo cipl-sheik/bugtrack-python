@@ -16,7 +16,7 @@ pub fn initialize_tracing(py_impl: Bound<'_, PyAny>) {
 Usage in Python would then look like:
 ```
 bugtracking.init(
-    dsn=sentry_dsn,
+    dsn=bugtrack_dsn,
     integrations=[
         RustTracingIntegration(
             "demo_rust_extension",
@@ -34,7 +34,7 @@ import json
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import Integration
@@ -59,7 +59,7 @@ class EventTypeMapping(Enum):
     Event = auto()
 
 
-def tracing_level_to_sentry_level(level: str) -> "bugtracking._types.LogLevelStr":
+def tracing_level_to_bugtrack_level(level: str) -> "bugtracking._types.LogLevelStr":
     level = RustTracingLevel(level)
     if level in (RustTracingLevel.Trace, RustTracingLevel.Debug):
         return "debug"
@@ -98,18 +98,18 @@ def process_event(event: "Dict[str, Any]") -> None:
     metadata = event.get("metadata", {})
 
     logger = metadata.get("target")
-    level = tracing_level_to_sentry_level(metadata.get("level"))
+    level = tracing_level_to_bugtrack_level(metadata.get("level"))
     message: "bugtracking._types.Any" = event.get("message")
     contexts = extract_contexts(event)
 
-    sentry_event: "bugtracking._types.Event" = {
+    bugtrack_event: "bugtracking._types.Event" = {
         "logger": logger,
         "level": level,
         "message": message,
         "contexts": contexts,
     }
 
-    bugtracking.capture_event(sentry_event)
+    bugtracking.capture_event(bugtrack_event)
 
 
 def process_exception(event: "Dict[str, Any]") -> None:
@@ -117,7 +117,7 @@ def process_exception(event: "Dict[str, Any]") -> None:
 
 
 def process_breadcrumb(event: "Dict[str, Any]") -> None:
-    level = tracing_level_to_sentry_level(event.get("metadata", {}).get("level"))
+    level = tracing_level_to_bugtrack_level(event.get("metadata", {}).get("level"))
     message = event.get("message")
 
     bugtracking.add_breadcrumb(level=level, message=message)
@@ -166,7 +166,7 @@ class RustTracingLayer:
         """
         return bool(self.include_tracing_fields)
 
-    def on_event(self, event: str, sentry_span: "Span") -> None:
+    def on_event(self, event: str, bugtrack_span: "Span") -> None:
         deserialized_event = json.loads(event)
         metadata = deserialized_event.get("metadata", {})
 
@@ -192,49 +192,49 @@ class RustTracingLayer:
         message = attrs.get("message")
 
         if message is not None:
-            sentry_span_name = message
+            bugtrack_span_name = message
         elif module_path is not None and name is not None:
-            sentry_span_name = f"{module_path}::{name}"
+            bugtrack_span_name = f"{module_path}::{name}"
         elif name is not None:
-            sentry_span_name = name
+            bugtrack_span_name = name
         else:
-            sentry_span_name = "<unknown>"
+            bugtrack_span_name = "<unknown>"
 
         if bugtracking.get_current_span() is None:
             return None
 
-        sentry_span = bugtracking.start_span(
-            name=sentry_span_name,
+        bugtrack_span = bugtracking.start_span(
+            name=bugtrack_span_name,
             attributes={
-                ATTRIBUTE.SENTRY_OP: "function",
-                ATTRIBUTE.SENTRY_ORIGIN: self.origin,
+                ATTRIBUTE.BUGTRACK_OP: "function",
+                ATTRIBUTE.BUGTRACK_ORIGIN: self.origin,
             },
         )
         fields = metadata.get("fields", [])
         for field in fields:
             if self._include_tracing_fields():
-                sentry_span.set_attribute(field, attrs.get(field))
+                bugtrack_span.set_attribute(field, attrs.get(field))
             else:
-                sentry_span.set_attribute(field, SENSITIVE_DATA_SUBSTITUTE)
+                bugtrack_span.set_attribute(field, SENSITIVE_DATA_SUBSTITUTE)
 
-        return sentry_span
+        return bugtrack_span
 
-    def on_close(self, span_id: str, sentry_span: "Span") -> None:
-        if sentry_span is None:
+    def on_close(self, span_id: str, bugtrack_span: "Span") -> None:
+        if bugtrack_span is None:
             return
 
-        sentry_span.__exit__(None, None, None)
+        bugtrack_span.__exit__(None, None, None)
 
-    def on_record(self, span_id: str, values: str, sentry_span: "Span") -> None:
-        if sentry_span is None:
+    def on_record(self, span_id: str, values: str, bugtrack_span: "Span") -> None:
+        if bugtrack_span is None:
             return
 
         deserialized_values = json.loads(values)
         for key, value in deserialized_values.items():
             if self._include_tracing_fields():
-                sentry_span.set_attribute(key, value)
+                bugtrack_span.set_attribute(key, value)
             else:
-                sentry_span.set_attribute(key, SENSITIVE_DATA_SUBSTITUTE)
+                bugtrack_span.set_attribute(key, SENSITIVE_DATA_SUBSTITUTE)
 
 
 class RustTracingIntegration(Integration):

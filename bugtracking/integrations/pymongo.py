@@ -1,7 +1,7 @@
 import copy
 import json
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -156,8 +156,8 @@ class CommandTracer(monitoring.CommandListener):
                 ATTRIBUTE.DB_OPERATION_NAME: operation_name,
                 ATTRIBUTE.DB_COLLECTION_NAME: collection_name,
                 ATTRIBUTE.DB_QUERY_TEXT: query,
-                ATTRIBUTE.SENTRY_OP: OP.DB,
-                ATTRIBUTE.SENTRY_ORIGIN: PyMongoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.DB,
+                ATTRIBUTE.BUGTRACK_ORIGIN: PyMongoIntegration.origin,
                 **db_data,
             }
 

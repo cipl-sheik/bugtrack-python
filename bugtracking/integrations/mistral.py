@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from functools import wraps
 from typing import TYPE_CHECKING, cast
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -233,8 +233,8 @@ def _wrap_complete(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name=f"chat {model}" if model is not None else "chat",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-                ATTRIBUTE.SENTRY_ORIGIN: MistralIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: MistralIntegration.origin,
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: "mistral",
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "chat",
             },
@@ -353,8 +353,8 @@ def _wrap_complete_async(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name=f"chat {model}" if model is not None else "chat",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-                ATTRIBUTE.SENTRY_ORIGIN: MistralIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: MistralIntegration.origin,
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: "mistral",
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "chat",
             },

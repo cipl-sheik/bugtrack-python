@@ -15,7 +15,7 @@ from bugtracking.utils import (
     env_to_bool,
 )
 from bugtracking.utils import (
-    logger as sentry_logger,
+    logger as bugtrack_logger,
 )
 
 logger = logging.getLogger("spotlight")
@@ -26,13 +26,13 @@ DEFAULT_SPOTLIGHT_URL = "http://localhost:8969/stream"
 
 class SpotlightClient:
     """
-    A client for sending envelopes to Sentry Spotlight.
+    A client for sending envelopes to AppRadar Spotlight.
 
     Implements exponential backoff retry logic per the SDK spec:
     - Logs error at least once when server is unreachable
     - Does not log for every failed envelope
     - Uses exponential backoff to avoid hammering an unavailable server
-    - Never blocks normal Sentry operation
+    - Never blocks normal AppRadar operation
     """
 
     # Exponential backoff settings
@@ -61,7 +61,7 @@ class SpotlightClient:
                 body=body.getvalue(),
                 method="POST",
                 headers={
-                    "Content-Type": "application/x-sentry-envelope",
+                    "Content-Type": "application/x-bugtrack-envelope",
                 },
             )
             req.close()
@@ -75,7 +75,7 @@ class SpotlightClient:
             self._retry_delay = min(self._retry_delay * 2, self.MAX_RETRY_DELAY)
 
             # Log error once per backoff cycle (we skip sends during backoff, so only one failure per cycle)
-            sentry_logger.warning(
+            bugtrack_logger.warning(
                 "Failed to send envelope to Spotlight at %s: %s. "
                 "Will retry after %.1f seconds.",
                 self.url,
@@ -85,17 +85,17 @@ class SpotlightClient:
 
 
 def _resolve_spotlight_url(
-    spotlight_config: "Any", sentry_logger: "Any"
+    spotlight_config: "Any", bugtrack_logger: "Any"
 ) -> "Optional[str]":
     """
     Resolve the Spotlight URL based on config and environment variable.
 
     Implements precedence rules per the SDK spec:
-    https://develop.sentry.dev/sdk/expected-features/spotlight/
+    https://appradar.colanapps.in/sdk/expected-features/spotlight/
 
     Returns the resolved URL string, or None if Spotlight should be disabled.
     """
-    spotlight_env_value = os.environ.get("SENTRY_SPOTLIGHT")
+    spotlight_env_value = os.environ.get("BUGTRACK_SPOTLIGHT")
 
     # Parse env var to determine if it's a boolean or URL
     spotlight_from_env: "Optional[bool]" = None
@@ -110,13 +110,13 @@ def _resolve_spotlight_url(
             spotlight_from_env = parsed
 
     # Apply precedence rules per spec:
-    # https://develop.sentry.dev/sdk/expected-features/spotlight/#precedence-rules
+    # https://appradar.colanapps.in/sdk/expected-features/spotlight/#precedence-rules
     if spotlight_config is False:
         # Config explicitly disables spotlight - warn if env var was set
         if spotlight_from_env:
-            sentry_logger.warning(
+            bugtrack_logger.warning(
                 "Spotlight is disabled via spotlight=False config option, "
-                "ignoring SENTRY_SPOTLIGHT environment variable."
+                "ignoring BUGTRACK_SPOTLIGHT environment variable."
             )
         return None
     elif spotlight_config is True:
@@ -129,9 +129,9 @@ def _resolve_spotlight_url(
     elif isinstance(spotlight_config, str):
         # Config has URL string - use config URL, warn if env var differs
         if spotlight_env_value and spotlight_env_value != spotlight_config:
-            sentry_logger.warning(
+            bugtrack_logger.warning(
                 "Spotlight URL from config (%s) takes precedence over "
-                "SENTRY_SPOTLIGHT environment variable (%s).",
+                "BUGTRACK_SPOTLIGHT environment variable (%s).",
                 spotlight_config,
                 spotlight_env_value,
             )
@@ -148,7 +148,7 @@ def _resolve_spotlight_url(
 
 
 def setup_spotlight(options: "Dict[str, Any]") -> "Optional[SpotlightClient]":
-    url = _resolve_spotlight_url(options.get("spotlight"), sentry_logger)
+    url = _resolve_spotlight_url(options.get("spotlight"), bugtrack_logger)
 
     if url is None:
         return None

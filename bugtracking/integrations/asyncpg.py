@@ -4,7 +4,7 @@ import contextlib
 import re
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Optional, TypeVar
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -223,8 +223,8 @@ def _wrap_connect_addr(
         addr = kwargs.get("addr")
 
         span_attributes = {
-            ATTRIBUTE.SENTRY_OP: OP.DB,
-            ATTRIBUTE.SENTRY_ORIGIN: AsyncPGIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.DB,
+            ATTRIBUTE.BUGTRACK_ORIGIN: AsyncPGIntegration.origin,
             ATTRIBUTE.DB_SYSTEM_NAME: "postgresql",
             ATTRIBUTE.DB_USER: user,
             ATTRIBUTE.DB_NAMESPACE: database,

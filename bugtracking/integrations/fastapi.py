@@ -2,7 +2,7 @@ import sys
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import DidNotEnable, _check_minimum_version
@@ -60,7 +60,7 @@ class FastApiIntegration(StarletteIntegration):
         patch_get_request_handler()
 
 
-async def _sentry_dependency(conn: HTTPConnection) -> "AsyncGenerator[None, None]":
+async def _bugtrack_dependency(conn: HTTPConnection) -> "AsyncGenerator[None, None]":
     """
     Global dependency, added to every FastAPI app, that attaches request info to
     errors and the server segment span.
@@ -105,7 +105,7 @@ async def _sentry_dependency(conn: HTTPConnection) -> "AsyncGenerator[None, None
         route_path if route_path is not None else _DEFAULT_TRANSACTION_NAME,
         source=SegmentNameSource.ROUTE,
     )
-    sentry_scope = bugtracking.get_isolation_scope()
+    bugtrack_scope = bugtracking.get_isolation_scope()
     extractor = StarletteRequestExtractor(request)
 
     def _make_request_event_processor(
@@ -133,8 +133,8 @@ async def _sentry_dependency(conn: HTTPConnection) -> "AsyncGenerator[None, None
 
         return event_processor
 
-    sentry_scope._name = FastApiIntegration.identifier
-    sentry_scope.add_event_processor(
+    bugtrack_scope._name = FastApiIntegration.identifier
+    bugtrack_scope.add_event_processor(
         _make_request_event_processor(request, integration)
     )
 
@@ -161,20 +161,20 @@ async def _sentry_dependency(conn: HTTPConnection) -> "AsyncGenerator[None, None
 def patch_fastapi_init() -> None:
     old_init = fastapi.FastAPI.__init__
 
-    def _sentry_init(self: "Any", *args: "Any", **kwargs: "Any") -> None:
+    def _bugtrack_init(self: "Any", *args: "Any", **kwargs: "Any") -> None:
         kwargs["dependencies"] = [
-            fastapi.Depends(_sentry_dependency),
+            fastapi.Depends(_bugtrack_dependency),
             *(kwargs.get("dependencies") or []),
         ]
         old_init(self, *args, **kwargs)
 
-    fastapi.FastAPI.__init__ = _sentry_init
+    fastapi.FastAPI.__init__ = _bugtrack_init
 
 
 def patch_get_request_handler() -> None:
     old_get_request_handler = fastapi.routing.get_request_handler
 
-    def _sentry_get_request_handler(*args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_get_request_handler(*args: "Any", **kwargs: "Any") -> "Any":
         dependant = kwargs.get("dependant")
         if (
             dependant
@@ -185,4 +185,4 @@ def patch_get_request_handler() -> None:
 
         return old_get_request_handler(*args, **kwargs)
 
-    fastapi.routing.get_request_handler = _sentry_get_request_handler
+    fastapi.routing.get_request_handler = _bugtrack_get_request_handler

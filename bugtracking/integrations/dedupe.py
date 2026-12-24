@@ -31,10 +31,10 @@ class DedupeIntegration(Integration):
 
             exc = exc_info[1]
 
-            if getattr(exc, "_handled_by_sentry", False):
+            if getattr(exc, "_handled_by_bugtrack", False):
                 logger.info("DedupeIntegration dropped duplicated error event %s", exc)
                 return None
             else:
                 with capture_internal_exceptions():
-                    exc._handled_by_sentry = True
+                    exc._handled_by_bugtrack = True
                 return event

@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 
 from django import VERSION as DJANGO_VERSION
 from django.core.cache import CacheHandler
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 from urllib3.util import parse_url as urlparse
 
 import bugtracking
@@ -66,8 +66,8 @@ def _patch_cache_method(
         with bugtracking.start_span(
             name=description,
             attributes={
-                ATTRIBUTE.SENTRY_OP: op,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: op,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
             },
         ) as span:
             value = original_method(*args, **kwargs)
@@ -117,21 +117,21 @@ def _patch_cache_method(
             return value
 
     @functools.wraps(original_method)
-    def sentry_method(*args: "Any", **kwargs: "Any") -> "Any":
+    def bugtrack_method(*args: "Any", **kwargs: "Any") -> "Any":
         return _instrument_call(
             cache, method_name, original_method, args, kwargs, address, port
         )
 
-    setattr(cache, method_name, sentry_method)
+    setattr(cache, method_name, bugtrack_method)
 
 
 def _patch_cache(
     cache: "CacheHandler", address: "Optional[str]" = None, port: "Optional[int]" = None
 ) -> None:
-    if not hasattr(cache, "_sentry_patched"):
+    if not hasattr(cache, "_bugtrack_patched"):
         for method_name in METHODS_TO_INSTRUMENT:
             _patch_cache_method(cache, method_name, address, port)
-        cache._sentry_patched = True
+        cache._bugtrack_patched = True
 
 
 def _get_address_port(
@@ -141,7 +141,7 @@ def _get_address_port(
 
     # TODO: location can also be an array of locations
     #       see: https://docs.djangoproject.com/en/5.0/topics/cache/#redis
-    #       GitHub issue: https://github.com/getsentry/sentry-python/issues/3062
+    #       GitHub issue: https://github.com/cipl-sheik/bugtrack-python/issues/3062
     if not isinstance(location, str):
         return None, None
 
@@ -170,12 +170,12 @@ def should_enable_cache_spans() -> bool:
 
 
 def patch_caching() -> None:
-    if not hasattr(CacheHandler, "_sentry_patched"):
+    if not hasattr(CacheHandler, "_bugtrack_patched"):
         if DJANGO_VERSION < (3, 2):
             original_get_item = CacheHandler.__getitem__
 
             @functools.wraps(original_get_item)
-            def sentry_get_item(self: "CacheHandler", alias: str) -> "Any":
+            def bugtrack_get_item(self: "CacheHandler", alias: str) -> "Any":
                 cache = original_get_item(self, alias)
 
                 if should_enable_cache_spans():
@@ -189,14 +189,14 @@ def patch_caching() -> None:
 
                 return cache
 
-            CacheHandler.__getitem__ = sentry_get_item
-            CacheHandler._sentry_patched = True
+            CacheHandler.__getitem__ = bugtrack_get_item
+            CacheHandler._bugtrack_patched = True
 
         else:
             original_create_connection = CacheHandler.create_connection
 
             @functools.wraps(original_create_connection)
-            def sentry_create_connection(self: "CacheHandler", alias: str) -> "Any":
+            def bugtrack_create_connection(self: "CacheHandler", alias: str) -> "Any":
                 cache = original_create_connection(self, alias)
 
                 if should_enable_cache_spans():
@@ -206,5 +206,5 @@ def patch_caching() -> None:
 
                 return cache
 
-            CacheHandler.create_connection = sentry_create_connection
-            CacheHandler._sentry_patched = True
+            CacheHandler.create_connection = bugtrack_create_connection
+            CacheHandler._bugtrack_patched = True

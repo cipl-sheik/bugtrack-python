@@ -94,7 +94,7 @@ _AWS_SIGV4_SIGNING_ALGORITHMS = frozenset(
 )
 
 MAX_STACK_FRAMES = 2000
-"""Maximum number of stack frames to send to Sentry.
+"""Maximum number of stack frames to send to AppRadar.
 
 If we have more than this number of stack frames, we will stop processing
 the stacktrace to avoid getting stuck in a long-lasting loop. This value
@@ -243,7 +243,7 @@ def capture_internal_exception(exc_info: "ExcInfo") -> None:
     Capture an exception that is likely caused by a bug in the SDK
     itself.
 
-    These exceptions do not end up in Sentry and are just logged instead.
+    These exceptions do not end up in AppRadar and are just logged instead.
     """
     if bugtracking.get_client().is_active():
         logger.error("Internal error in bugtracking", exc_info=exc_info)
@@ -441,12 +441,12 @@ class Auth:
 
     def to_header(self) -> str:
         """Returns the auth header a string."""
-        rv = [("sentry_key", self.public_key), ("sentry_version", self.version)]
+        rv = [("bugtrack_key", self.public_key), ("bugtrack_version", self.version)]
         if self.client is not None:
-            rv.append(("sentry_client", self.client))
+            rv.append(("bugtrack_client", self.client))
         if self.secret_key is not None:
-            rv.append(("sentry_secret", self.secret_key))
-        return "Sentry " + ", ".join("%s=%s" % (key, value) for key, value in rv)
+            rv.append(("bugtrack_secret", self.secret_key))
+        return "AppRadar " + ", ".join("%s=%s" % (key, value) for key, value in rv)
 
 
 def get_type_name(cls: "Optional[type]") -> "Optional[str]":
@@ -721,10 +721,10 @@ def single_exception_from_error_tuple(
     full_stack: "Optional[list[dict[str, Any]]]" = None,
 ) -> "Dict[str, Any]":
     """
-    Creates a dict that goes into the events `exception.values` list and is ingestible by Sentry.
+    Creates a dict that goes into the events `exception.values` list and is ingestible by AppRadar.
 
     See the Exception Interface documentation for more details:
-    https://develop.sentry.dev/sdk/event-payloads/exception/
+    https://appradar.colanapps.in/sdk/event-payloads/exception/
     """
     exception_value: "Dict[str, Any]" = {}
     exception_value["mechanism"] = (
@@ -858,11 +858,11 @@ def exceptions_from_error(
     seen_exception_ids: "Optional[Set[int]]" = None,
 ) -> "Tuple[int, List[Dict[str, Any]]]":
     """
-    Convert the given exception information into the Sentry "exception" format.
+    Convert the given exception information into the AppRadar "exception" format.
 
     This will return a list of exceptions (a flattened tree of exceptions) in the
     format of the Exception Interface documentation:
-    https://develop.sentry.dev/sdk/telemetry/errors/#exception-interface
+    https://appradar.colanapps.in/sdk/telemetry/errors/#exception-interface
 
     This function can handle:
     - simple exceptions
@@ -969,9 +969,9 @@ def exceptions_from_error_tuple(
     full_stack: "Optional[list[dict[str, Any]]]" = None,
 ) -> "List[Dict[str, Any]]":
     """
-    Convert an exception into Sentry's structured "exception" format.
+    Convert an exception into AppRadar's structured "exception" format.
 
-    See https://develop.sentry.dev/sdk/telemetry/errors/#exception-interface
+    See https://appradar.colanapps.in/sdk/telemetry/errors/#exception-interface
     This is the entry point for exception handling.
     """
     exc_type, exc_value, tb = exc_info
@@ -1306,7 +1306,7 @@ def parse_version(version: str) -> "Optional[Tuple[int, ...]]":
     return release_tuple
 
 
-_is_sentry_internal_task = ContextVar("is_sentry_internal_task", default=False)
+_is_bugtrack_internal_task = ContextVar("is_bugtrack_internal_task", default=False)
 
 # These exceptions won't set the span status to error if they occur. Use
 # register_control_flow_exception to add to this list
@@ -1314,17 +1314,17 @@ _control_flow_exception_classes: "set[type]" = set()
 
 
 def is_internal_task() -> bool:
-    return _is_sentry_internal_task.get()
+    return _is_bugtrack_internal_task.get()
 
 
 @contextmanager
-def mark_sentry_task_internal() -> "Generator[None, None, None]":
-    """Context manager to mark a task as Sentry internal."""
-    token = _is_sentry_internal_task.set(True)
+def mark_bugtrack_task_internal() -> "Generator[None, None, None]":
+    """Context manager to mark a task as AppRadar internal."""
+    token = _is_bugtrack_internal_task.set(True)
     try:
         yield
     finally:
-        _is_sentry_internal_task.reset(token)
+        _is_bugtrack_internal_task.reset(token)
 
 
 def qualname_from_function(func: "Callable[..., Any]") -> "Optional[str]":
@@ -1591,9 +1591,9 @@ def match_regex_list(
     return False
 
 
-def is_sentry_url(client: "bugtracking.client.BaseClient", url: str) -> bool:
+def is_bugtrack_url(client: "bugtracking.client.BaseClient", url: str) -> bool:
     """
-    Determines whether the given URL's hostname matches the Sentry DSN.
+    Determines whether the given URL's hostname matches the AppRadar DSN.
 
     ``url`` may be an absolute URL or a raw host with an optional port.
     """
@@ -1723,13 +1723,13 @@ def ensure_integration_enabled(
     original_function: "Union[Callable[P, R], Callable[P, None]]" = _no_op,
 ) -> "Callable[[Callable[P, R]], Callable[P, R]]":
     """
-    Ensures a given integration is enabled prior to calling a Sentry-patched function.
+    Ensures a given integration is enabled prior to calling a AppRadar-patched function.
 
     The function takes as its parameters the integration that must be enabled and the original
     function that the SDK is patching. The function returns a function that takes the
-    decorated (Sentry-patched) function as its parameter, and returns a function that, when
+    decorated (AppRadar-patched) function as its parameter, and returns a function that, when
     called, checks whether the given integration is enabled. If the integration is enabled, the
-    function calls the decorated, Sentry-patched function. If the integration is not enabled,
+    function calls the decorated, AppRadar-patched function. If the integration is not enabled,
     the original function is called.
 
     The function also takes care of preserving the original function's signature and docstring.
@@ -1748,15 +1748,15 @@ def ensure_integration_enabled(
         # ensure the default _no_op function is only used when R is None.
         original_function = cast(Callable[P, R], original_function)
 
-    def patcher(sentry_patched_function: "Callable[P, R]") -> "Callable[P, R]":
+    def patcher(bugtrack_patched_function: "Callable[P, R]") -> "Callable[P, R]":
         def runner(*args: "P.args", **kwargs: "P.kwargs") -> "R":
             if bugtracking.get_client().get_integration(integration) is None:
                 return original_function(*args, **kwargs)
 
-            return sentry_patched_function(*args, **kwargs)
+            return bugtrack_patched_function(*args, **kwargs)
 
         if original_function is _no_op:
-            return wraps(sentry_patched_function)(runner)
+            return wraps(bugtrack_patched_function)(runner)
 
         return wraps(original_function)(runner)
 
@@ -1965,7 +1965,7 @@ def format_attribute(val: "Any") -> "AttributeValue":
 
     Note: This is not the final attribute value format. Before they're sent,
     they're serialized further into the actual format the protocol expects:
-    https://develop.sentry.dev/sdk/telemetry/attributes/
+    https://appradar.colanapps.in/sdk/telemetry/attributes/
     """
     if isinstance(val, (bool, int, float, str)):
         if isinstance(val, float) and (math.isinf(val) or math.isnan(val)):

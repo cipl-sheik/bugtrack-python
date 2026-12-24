@@ -1,7 +1,7 @@
 import json
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -204,16 +204,16 @@ def ai_client_context(
     model_name = None
     if agent.model:
         model_name = agent.model.model if hasattr(agent.model, "model") else agent.model
-    elif hasattr(agent, "_sentry_request_model"):
-        model_name = agent._sentry_request_model
+    elif hasattr(agent, "_bugtrack_request_model"):
+        model_name = agent._bugtrack_request_model
 
     client_options = bugtracking.get_client().options
 
     context = _AgentFrameworkChatGenerationContext(
         name=f"chat {model_name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-            ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+            ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
             ATTRIBUTE.GEN_AI_OPERATION_NAME: "chat",
         },
     )
@@ -226,8 +226,8 @@ def ai_client_context(
         request_model_name = agent.model.model
     elif isinstance(agent.model, str):
         request_model_name = agent.model
-    elif hasattr(agent, "_sentry_request_model"):
-        request_model_name = agent._sentry_request_model
+    elif hasattr(agent, "_bugtrack_request_model"):
+        request_model_name = agent._bugtrack_request_model
 
     if request_model_name:
         context.span.set_attribute(ATTRIBUTE.GEN_AI_REQUEST_MODEL, request_model_name)
@@ -290,6 +290,6 @@ def update_ai_client_span(
 
     # Set conversation ID from agent if available
     if agent:
-        conv_id = getattr(agent, "_sentry_conversation_id", None)
+        conv_id = getattr(agent, "_bugtrack_conversation_id", None)
         if conv_id:
             span.set_attribute(ATTRIBUTE.GEN_AI_CONVERSATION_ID, conv_id)

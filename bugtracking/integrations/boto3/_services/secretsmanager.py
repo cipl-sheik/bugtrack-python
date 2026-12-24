@@ -1,7 +1,7 @@
 import re
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 from bugtracking.integrations.boto3._services.base import _ServiceExtension
 from bugtracking.integrations.boto3._utils import (

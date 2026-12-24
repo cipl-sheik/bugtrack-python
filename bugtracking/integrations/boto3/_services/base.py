@@ -21,11 +21,11 @@ class _ServiceExtension:
         self.request_start_time: "Optional[float]" = None
 
     def get_span_op(self, ctx: "AwsCallContext") -> "Optional[str]":
-        """Return an optional `sentry.op` override, or `None` to keep the default."""
+        """Return an optional `bugtrack.op` override, or `None` to keep the default."""
         return None
 
     def get_span_origin(self, ctx: "AwsCallContext") -> "Optional[str]":
-        """Return an optional `sentry.origin` override, or `None` to keep the default."""
+        """Return an optional `bugtrack.origin` override, or `None` to keep the default."""
         return None
 
     def get_span_name(

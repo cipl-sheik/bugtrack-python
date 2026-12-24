@@ -1,7 +1,7 @@
 import sys
 from functools import wraps
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
@@ -105,7 +105,7 @@ def _get_view_function_response(
                     ]
 
                 attributes = {
-                    ATTRIBUTE.SENTRY_ORIGIN: ChaliceIntegration.origin,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: ChaliceIntegration.origin,
                     **header_attrs,
                     **additional_attrs,
                 }
@@ -121,11 +121,11 @@ def _get_view_function_response(
                 exc_info = sys.exc_info()
                 if segment:
                     segment.status = SpanStatus.ERROR.value
-                sentry_event, hint = event_from_exception(
+                bugtrack_event, hint = event_from_exception(
                     exc_info,
                     mechanism={"type": "chalice", "handled": False},
                 )
-                bugtracking.capture_event(sentry_event, hint=hint)
+                bugtracking.capture_event(bugtrack_event, hint=hint)
                 if segment is None:
                     client.flush()
                 raise
@@ -146,7 +146,7 @@ class ChaliceIntegration(Integration):
 
         old_get_view_function_response = RestAPIEventHandler._get_view_function_response
 
-        def sentry_event_response(
+        def bugtrack_event_response(
             app: "Any", view_function: "F", function_args: "Dict[str, Any]"
         ) -> "Any":
             wrapped_view_function = _get_view_function_response(
@@ -157,7 +157,7 @@ class ChaliceIntegration(Integration):
                 app, wrapped_view_function, function_args
             )
 
-        RestAPIEventHandler._get_view_function_response = sentry_event_response
+        RestAPIEventHandler._get_view_function_response = bugtrack_event_response
 
         # for everything else (like events)
         chalice.app.EventSourceHandler = EventSourceHandler

@@ -17,7 +17,7 @@ from typing import (
 )
 
 from google.genai.types import Content, GenerateContentConfig, Part, PartDict
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking._types import BLOB_DATA_SUBSTITUTE
@@ -682,8 +682,8 @@ def _create_tool_span(tool_name: str, tool_doc: "Optional[str]") -> "Span":
     span = bugtracking.start_span(
         name=f"execute_tool {tool_name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.GEN_AI_EXECUTE_TOOL,
-            ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
+            ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_EXECUTE_TOOL,
+            ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
             ATTRIBUTE.GEN_AI_TOOL_NAME: tool_name,
         },
     )

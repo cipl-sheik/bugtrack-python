@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP, SPANDATA
@@ -16,7 +16,7 @@ from bugtracking.integrations.boto3.consts import (
 from bugtracking.traces import BAGGAGE_HEADER_NAME, NoOpSpan, Span
 from bugtracking.tracing_utils import (
     add_http_breadcrumb,
-    add_sentry_baggage_to_headers,
+    add_bugtrack_baggage_to_headers,
     get_url_attributes,
     should_propagate_trace,
 )
@@ -166,11 +166,11 @@ def _start_client_span(
         ATTRIBUTE.RPC_SYSTEM_NAME: AWS_RPC_SYSTEM_NAME,
         # all client call spans are by default "client" spans.
         # https://opentelemetry.io/docs/specs/semconv/cloud-providers/aws-sdk/#aws-sdk-spans
-        ATTRIBUTE.SENTRY_KIND: "client",
+        ATTRIBUTE.BUGTRACK_KIND: "client",
     }
     attributes.update(_get_client_attributes(ctx))
 
-    # `sentry.op` and `sentry.origin` are set to generic defaults, which a service
+    # `bugtrack.op` and `bugtrack.origin` are set to generic defaults, which a service
     # extension can override with `get_span_op()` and `get_span_origin()`.
     span_op = OP.RPC
     span_origin = ORIGIN
@@ -195,8 +195,8 @@ def _start_client_span(
     # https://opentelemetry.io/docs/specs/semconv/rpc/rpc-spans/#rpc-client-span
     attributes.update(
         {
-            ATTRIBUTE.SENTRY_OP: span_op,
-            ATTRIBUTE.SENTRY_ORIGIN: span_origin,
+            ATTRIBUTE.BUGTRACK_OP: span_op,
+            ATTRIBUTE.BUGTRACK_ORIGIN: span_origin,
         }
     )
     return bugtracking.start_span(
@@ -231,8 +231,8 @@ def _instrument_streaming_body(span: "Span", parsed: "Dict[str, Any]") -> bool:
         # unrelated new spans attach to the stream span since it's the current span.
         active=False,
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.HTTP_CLIENT_STREAM,
-            ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
+            ATTRIBUTE.BUGTRACK_OP: OP.HTTP_CLIENT_STREAM,
+            ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
         },
     )
 
@@ -260,7 +260,7 @@ def _instrument_streaming_body(span: "Span", parsed: "Dict[str, Any]") -> bool:
         content_length = body._content_length  # type: ignore[attr-defined]
         return content_length is not None and body._amount_read >= int(content_length)  # type: ignore[attr-defined]
 
-    def sentry_streaming_body_read(*args: "Any", **kwargs: "Any") -> bytes:
+    def bugtrack_streaming_body_read(*args: "Any", **kwargs: "Any") -> bytes:
         nonlocal read_in_progress
         read_in_progress = True
         try:
@@ -282,7 +282,7 @@ def _instrument_streaming_body(span: "Span", parsed: "Dict[str, Any]") -> bool:
         finally:
             read_in_progress = False
 
-    def sentry_streaming_body_close(*args: "Any", **kwargs: "Any") -> None:
+    def bugtrack_streaming_body_close(*args: "Any", **kwargs: "Any") -> None:
         try:
             orig_close(*args, **kwargs)
             finish_span()
@@ -290,7 +290,7 @@ def _instrument_streaming_body(span: "Span", parsed: "Dict[str, Any]") -> bool:
             finish_span(error)
             raise
 
-    def sentry_raw_stream_close(*args: "Any", **kwargs: "Any") -> None:
+    def bugtrack_raw_stream_close(*args: "Any", **kwargs: "Any") -> None:
         try:
             orig_raw_close(*args, **kwargs)
             if not read_in_progress:
@@ -305,9 +305,9 @@ def _instrument_streaming_body(span: "Span", parsed: "Dict[str, Any]") -> bool:
         raw_stream = body._raw_stream  # type: ignore[attr-defined]
         orig_raw_close = raw_stream.close
 
-        raw_stream.close = sentry_raw_stream_close
-        body.read = sentry_streaming_body_read  # type: ignore
-        body.close = sentry_streaming_body_close  # type: ignore
+        raw_stream.close = bugtrack_raw_stream_close
+        body.read = bugtrack_streaming_body_read  # type: ignore
+        body.close = bugtrack_streaming_body_close  # type: ignore
     except Exception:
         finish_span()
         raise
@@ -344,7 +344,7 @@ def _add_request_breadcrumb(request: "AWSRequest") -> None:
     add_http_breadcrumb(None, breadcrumb)
 
 
-def _sentry_request_created(
+def _bugtrack_request_created(
     request: "AWSRequest", operation_name: str, **kwargs: "Any"
 ) -> None:
     """
@@ -370,10 +370,10 @@ def _sentry_request_created(
 
         _set_request_attributes(span, request)
         # each attempt has a fresh `request.context`; carry the active client span.
-        request.context["_sentrysdk_span"] = span
+        request.context["_bugtracksdk_span"] = span
 
 
-def _sentry_before_sign(
+def _bugtrack_before_sign(
     request: "AWSRequest", signature_version: "Any", **kwargs: "Any"
 ) -> None:
     client = bugtracking.get_client()
@@ -404,13 +404,13 @@ def _sentry_before_sign(
             request.headers[key] = value
 
         # use span associated with this botocore request
-        span = request.context.get("_sentrysdk_span")
+        span = request.context.get("_bugtracksdk_span")
         headers = bugtracking.get_current_scope().iter_trace_propagation_headers(
             span=span
         )
         for header_name, header_value in headers:
             if header_name != BAGGAGE_HEADER_NAME:
-                # normal headers (e.g. `sentry-trace`) are non-shared, so replace stale values
+                # normal headers (e.g. `bugtrack-trace`) are non-shared, so replace stale values
                 _replace_header(request, header_name, header_value)
                 continue
 
@@ -419,7 +419,7 @@ def _sentry_before_sign(
             combined_baggage = {
                 BAGGAGE_HEADER_NAME: ",".join(str(value) for value in existing_values)
             }
-            add_sentry_baggage_to_headers(combined_baggage, header_value)
+            add_bugtrack_baggage_to_headers(combined_baggage, header_value)
             _replace_header(
                 request, BAGGAGE_HEADER_NAME, combined_baggage[BAGGAGE_HEADER_NAME]
             )

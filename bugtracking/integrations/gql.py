@@ -132,7 +132,7 @@ def _patch_execute() -> None:
     # gql.Client.execute() accepts a positional-only "request"
     # parameter with version 4.0.0.
     @ensure_integration_enabled(GQLIntegration, real_execute)
-    def sentry_patched_execute(
+    def bugtrack_patched_execute(
         self: "gql.Client",
         document: "DocumentNode",
         *args: "Any",
@@ -157,7 +157,7 @@ def _patch_execute() -> None:
                 bugtracking.capture_event(event, hint)
                 raise e
 
-    gql.Client.execute = sentry_patched_execute
+    gql.Client.execute = bugtrack_patched_execute
 
 
 def _make_gql_event_processor(

@@ -11,7 +11,7 @@ from functools import wraps
 from itertools import chain
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking._types import AnnotatedValue
@@ -25,7 +25,7 @@ from bugtracking.session import Session
 from bugtracking.traces import (
     _DEFAULT_PARENT_SPAN,
     BAGGAGE_HEADER_NAME,
-    SENTRY_TRACE_HEADER_NAME,
+    BUGTRACK_TRACE_HEADER_NAME,
     NoOpSpan,
     Span,
 )
@@ -344,8 +344,8 @@ class Scope:
         return _global_scope
 
     def set_global_attributes(self) -> None:
-        self.set_attribute(ATTRIBUTE.SENTRY_SDK_NAME, SDK_INFO["name"])
-        self.set_attribute(ATTRIBUTE.SENTRY_SDK_VERSION, SDK_INFO["version"])
+        self.set_attribute(ATTRIBUTE.BUGTRACK_SDK_NAME, SDK_INFO["name"])
+        self.set_attribute(ATTRIBUTE.BUGTRACK_SDK_VERSION, SDK_INFO["version"])
 
         self.set_attribute(
             ATTRIBUTE.PROCESS_RUNTIME_NAME,
@@ -364,11 +364,11 @@ class Scope:
 
         environment = options.get("environment")
         if environment:
-            self.set_attribute(ATTRIBUTE.SENTRY_ENVIRONMENT, environment)
+            self.set_attribute(ATTRIBUTE.BUGTRACK_ENVIRONMENT, environment)
 
         release = options.get("release")
         if release:
-            self.set_attribute(ATTRIBUTE.SENTRY_RELEASE, release)
+            self.set_attribute(ATTRIBUTE.BUGTRACK_RELEASE, release)
 
     @classmethod
     def last_event_id(cls) -> "Optional[str]":
@@ -379,9 +379,9 @@ class Scope:
         has been captured. We do not consider events that are dropped, e.g. by a before_send hook.
         Transactions also are not considered events in this context.
 
-        The event corresponding to the returned event ID is NOT guaranteed to actually be sent to Sentry;
+        The event corresponding to the returned event ID is NOT guaranteed to actually be sent to AppRadar;
         whether the event is sent depends on the transport. The event could be sent later or not at all.
-        Even a sent event could fail to arrive in Sentry due to network issues, exhausted quotas, or
+        Even a sent event could fail to arrive in AppRadar due to network issues, exhausted quotas, or
         various other reasons.
         """
         return cls.get_isolation_scope()._last_event_id
@@ -493,26 +493,26 @@ class Scope:
 
     def _load_trace_data_from_env(self) -> "Optional[Dict[str, str]]":
         """
-        Load Sentry trace id and baggage from environment variables.
-        Can be disabled by setting SENTRY_USE_ENVIRONMENT to "false".
+        Load AppRadar trace id and baggage from environment variables.
+        Can be disabled by setting BUGTRACK_USE_ENVIRONMENT to "false".
         """
         incoming_trace_information: "Optional[Dict[str, str]]" = None
 
-        sentry_use_environment = (
-            os.environ.get("SENTRY_USE_ENVIRONMENT") or ""
+        bugtrack_use_environment = (
+            os.environ.get("BUGTRACK_USE_ENVIRONMENT") or ""
         ).lower()
-        use_environment = sentry_use_environment not in FALSE_VALUES
+        use_environment = bugtrack_use_environment not in FALSE_VALUES
         if use_environment:
             incoming_trace_information = {}
 
-            if os.environ.get("SENTRY_TRACE"):
-                incoming_trace_information[SENTRY_TRACE_HEADER_NAME] = (
-                    os.environ.get("SENTRY_TRACE") or ""
+            if os.environ.get("BUGTRACK_TRACE"):
+                incoming_trace_information[BUGTRACK_TRACE_HEADER_NAME] = (
+                    os.environ.get("BUGTRACK_TRACE") or ""
                 )
 
-            if os.environ.get("SENTRY_BAGGAGE"):
+            if os.environ.get("BUGTRACK_BAGGAGE"):
                 incoming_trace_information[BAGGAGE_HEADER_NAME] = (
-                    os.environ.get("SENTRY_BAGGAGE") or ""
+                    os.environ.get("BUGTRACK_BAGGAGE") or ""
                 )
 
         return incoming_trace_information or None
@@ -543,7 +543,7 @@ class Scope:
 
     def get_traceparent(self, *args: "Any", **kwargs: "Any") -> "Optional[str]":
         """
-        Returns the Sentry "sentry-trace" header (aka the traceparent) from the
+        Returns the AppRadar "bugtrack-trace" header (aka the traceparent) from the
         currently active span or the scopes Propagation Context.
         """
         client = self.get_client()
@@ -560,7 +560,7 @@ class Scope:
 
     def get_baggage(self, *args: "Any", **kwargs: "Any") -> "Optional[Baggage]":
         """
-        Returns the Sentry "baggage" header containing trace information from the
+        Returns the AppRadar "baggage" header containing trace information from the
         currently active span or the scopes Propagation Context.
         """
         client = self.get_client()
@@ -577,7 +577,7 @@ class Scope:
 
     def get_trace_context(self) -> "Dict[str, Any]":
         """
-        Returns the Sentry "trace" context from the Propagation Context.
+        Returns the AppRadar "trace" context from the Propagation Context.
         """
         if has_tracing_enabled(self.get_client().options) and self._span is not None:
             return self._span._get_trace_context()
@@ -705,7 +705,7 @@ class Scope:
             self._span._segment.name = name
             if source:
                 self._span._segment.set_attribute(
-                    ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE,
+                    ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE,
                     getattr(source, "value", source),
                 )
 
@@ -736,18 +736,18 @@ class Scope:
 
         if type(span) is Span:
             self._transaction = span.name
-            if span._attributes.get(ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE):
+            if span._attributes.get(ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE):
                 self._transaction_info["source"] = str(
-                    span._attributes[ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE]
+                    span._attributes[ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE]
                 )
             return
 
         if type(span) is NoOpSpan:
             if span._name is not None:
                 self._transaction = span.name
-            if span._attributes.get(ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE):
+            if span._attributes.get(ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE):
                 self._transaction_info["source"] = str(
-                    span._attributes[ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE]
+                    span._attributes[ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE]
                 )
 
     def set_tag(self, key: str, value: "Any") -> None:
@@ -872,7 +872,7 @@ class Scope:
         """
         Adds a breadcrumb.
 
-        :param crumb: Dictionary with the data as the sentry v7/v8 protocol expects.
+        :param crumb: Dictionary with the data as the bugtrack v7/v8 protocol expects.
 
         :param hint: An optional value that can be used by `before_breadcrumb`
             to customize the breadcrumbs that are emitted.
@@ -1110,8 +1110,8 @@ class Scope:
         propagation_context = self.get_active_propagation_context()
         baggage = propagation_context.baggage
 
-        if baggage is not None and baggage.sentry_items.get("sample_rate"):
-            baggage.sentry_items["sample_rate"] = str(sample_rate)
+        if baggage is not None and baggage.bugtrack_items.get("sample_rate"):
+            baggage.bugtrack_items["sample_rate"] = str(sample_rate)
 
     def capture_event(
         self,
@@ -1125,7 +1125,7 @@ class Scope:
 
         Merges given scope data and calls :py:meth:`bugtracking.client._Client.capture_event`.
 
-        :param event: A ready-made event that can be directly sent to Sentry.
+        :param event: A ready-made event that can be directly sent to AppRadar.
 
         :param hint: Contains metadata about the event that can be read from `before_send`, such as the original exception object or a HTTP request object.
 
@@ -1161,7 +1161,7 @@ class Scope:
         debug = client.options.get("debug", False)
         if debug:
             logger.debug(
-                f"[Sentry Logs] [{log.get('severity_text')}] {log.get('body')}"
+                f"[AppRadar Logs] [{log.get('severity_text')}] {log.get('body')}"
             )
 
         client._capture_log(log, scope=merged_scope)
@@ -1177,7 +1177,7 @@ class Scope:
         debug = client.options.get("debug", False)
         if debug:
             logger.debug(
-                f"[Sentry Metrics] [{metric.get('type')}] {metric.get('name')}: {metric.get('value')}"
+                f"[AppRadar Metrics] [{metric.get('type')}] {metric.get('name')}: {metric.get('value')}"
             )
 
         client._capture_metric(metric, scope=merged_scope)

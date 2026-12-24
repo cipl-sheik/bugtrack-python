@@ -2,7 +2,7 @@ import functools
 import json
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -74,8 +74,8 @@ def _wrap_perform_request(f: "Callable[P, T]") -> "Callable[P, T]":
             name=name,
             attributes={
                 **attributes,
-                ATTRIBUTE.SENTRY_OP: OP.DB,
-                ATTRIBUTE.SENTRY_ORIGIN: ElasticsearchIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.DB,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ElasticsearchIntegration.origin,
             },
         ):
             return f(*args, **kwargs)
@@ -103,8 +103,8 @@ def _wrap_perform_request_async(
             name=name,
             attributes={
                 **attributes,
-                ATTRIBUTE.SENTRY_OP: OP.DB,
-                ATTRIBUTE.SENTRY_ORIGIN: ElasticsearchIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.DB,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ElasticsearchIntegration.origin,
             },
         ):
             return await f(*args, **kwargs)

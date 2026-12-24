@@ -1,8 +1,8 @@
 """
-Code used for the Caches module in Sentry
+Code used for the Caches module in AppRadar
 """
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 from bugtracking.consts import OP
 from bugtracking.integrations.redis.utils import _get_safe_key, _key_as_string

@@ -279,7 +279,7 @@ class _Serializer:
                 if result is not NotImplemented:
                     return self._flatten_annotated(result)
 
-        sentry_repr = getattr(type(obj), "__sentry_repr__", None)
+        bugtrack_repr = getattr(type(obj), "__bugtrack_repr__", None)
 
         if obj is None or isinstance(obj, (bool, int, float)):
             if should_repr_strings or (
@@ -289,8 +289,8 @@ class _Serializer:
             else:
                 return obj
 
-        elif callable(sentry_repr):
-            return sentry_repr(obj)
+        elif callable(bugtrack_repr):
+            return bugtrack_repr(obj)
 
         elif isinstance(obj, datetime):
             return (

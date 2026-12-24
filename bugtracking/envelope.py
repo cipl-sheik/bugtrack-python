@@ -21,8 +21,8 @@ def parse_json(data: "Union[bytes, str]") -> "Any":
 
 class Envelope:
     """
-    Represents a Sentry Envelope. The calling code is responsible for adhering to the constraints
-    documented in the Sentry docs: https://develop.sentry.dev/sdk/envelopes/#data-model. In particular,
+    Represents a AppRadar Envelope. The calling code is responsible for adhering to the constraints
+    documented in the AppRadar docs: https://appradar.colanapps.in/sdk/envelopes/#data-model. In particular,
     each envelope may have at most one Item with type "event".
     """
 

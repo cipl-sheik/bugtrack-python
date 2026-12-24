@@ -1,6 +1,6 @@
 from contextlib import contextmanager
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -47,7 +47,7 @@ def _patch_graphql() -> None:
     old_graphql_async = graphene_schema.graphql
 
     @ensure_integration_enabled(GrapheneIntegration, old_graphql_sync)
-    def _sentry_patched_graphql_sync(
+    def _bugtrack_patched_graphql_sync(
         schema: "GraphQLSchema",
         source: "Union[str, Source]",
         *args: "Any",
@@ -72,7 +72,7 @@ def _patch_graphql() -> None:
 
         return result
 
-    async def _sentry_patched_graphql_async(
+    async def _bugtrack_patched_graphql_async(
         schema: "GraphQLSchema",
         source: "Union[str, Source]",
         *args: "Any",
@@ -101,8 +101,8 @@ def _patch_graphql() -> None:
 
         return result
 
-    graphene_schema.graphql_sync = _sentry_patched_graphql_sync
-    graphene_schema.graphql = _sentry_patched_graphql_async
+    graphene_schema.graphql_sync = _bugtrack_patched_graphql_sync
+    graphene_schema.graphql = _bugtrack_patched_graphql_async
 
 
 def _event_processor(event: "Event", hint: "Dict[str, Any]") -> "Event":
@@ -155,7 +155,7 @@ def graphql_span(
     _graphql_span = bugtracking.start_span(
         name=operation_name,
         attributes={
-            ATTRIBUTE.SENTRY_OP: op,
+            ATTRIBUTE.BUGTRACK_OP: op,
             ATTRIBUTE.GRAPHQL_OPERATION_NAME: operation_name,
             ATTRIBUTE.GRAPHQL_OPERATION_TYPE: operation_type,
             **additional_attributes,

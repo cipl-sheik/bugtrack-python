@@ -2,7 +2,7 @@ import urllib
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.data_collection import _apply_data_collection_filtering_to_query_string
@@ -23,7 +23,7 @@ class _RootPathInPath(Enum):
 
 def _get_headers(asgi_scope: "Any") -> "Dict[str, str]":
     """
-    Extract headers from the ASGI scope, in the format that the Sentry protocol expects.
+    Extract headers from the ASGI scope, in the format that the AppRadar protocol expects.
     """
     headers: "Dict[str, str]" = {}
     for raw_key, raw_value in asgi_scope["headers"]:
@@ -80,7 +80,7 @@ def _get_url(
 
 def _get_query(asgi_scope: "Any") -> "Optional[str]":
     """
-    Extract querystring from the ASGI scope, in the format that the Sentry protocol expects.
+    Extract querystring from the ASGI scope, in the format that the AppRadar protocol expects.
     """
     qs = asgi_scope.get("query_string")
     if not qs:

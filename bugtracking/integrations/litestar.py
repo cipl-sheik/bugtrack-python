@@ -1,7 +1,7 @@
 from collections.abc import Set
 from copy import deepcopy
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -12,7 +12,7 @@ from bugtracking.integrations import (
     Integration,
     _check_minimum_version,
 )
-from bugtracking.integrations.asgi import SentryAsgiMiddleware
+from bugtracking.integrations.asgi import AsgiMiddleware
 from bugtracking.integrations.logging import ignore_logger_for_events
 from bugtracking.traces import SegmentNameSource
 from bugtracking.utils import (
@@ -81,13 +81,13 @@ class LitestarIntegration(Integration):
         # (among other things):
         #   1. Logs them, some at least (such as 500s) as errors
         #   2. Calls after_exception hooks
-        # The `LitestarIntegration`` provides an after_exception hook (see `patch_app_init` below) to create a Sentry event
-        # from an exception, which ends up being called during step 2 above. However, the Sentry `LoggingIntegration` will
-        # by default create a Sentry event from error logs made in step 1 if we do not prevent it from doing so.
+        # The `LitestarIntegration`` provides an after_exception hook (see `patch_app_init` below) to create a AppRadar event
+        # from an exception, which ends up being called during step 2 above. However, the AppRadar `LoggingIntegration` will
+        # by default create a AppRadar event from error logs made in step 1 if we do not prevent it from doing so.
         ignore_logger_for_events("litestar")
 
 
-class SentryLitestarASGIMiddleware(SentryAsgiMiddleware):
+class LitestarASGIMiddleware(AsgiMiddleware):
     def __init__(
         self, app: "ASGIApp", span_origin: str = LitestarIntegration.origin
     ) -> None:
@@ -110,7 +110,7 @@ class SentryLitestarASGIMiddleware(SentryAsgiMiddleware):
 def patch_app_init() -> None:
     """
     Replaces the Litestar class's `__init__` function in order to inject `after_exception` handlers and set the
-    `SentryLitestarASGIMiddleware` as the outmost middleware in the stack.
+    `LitestarASGIMiddleware` as the outmost middleware in the stack.
     See:
     - https://docs.litestar.dev/2/usage/applications.html#after-exception
     - https://docs.litestar.dev/2/usage/middleware/using-middleware.html
@@ -125,7 +125,7 @@ def patch_app_init() -> None:
         ]
 
         middleware = kwargs.get("middleware") or []
-        kwargs["middleware"] = [SentryLitestarASGIMiddleware, *middleware]
+        kwargs["middleware"] = [LitestarASGIMiddleware, *middleware]
         old__init__(self, *args, **kwargs)
 
     Litestar.__init__ = injection_wrapper
@@ -147,7 +147,7 @@ def patch_middlewares() -> None:
 def enable_span_for_middleware(middleware: "Middleware") -> "Middleware":
     if (
         not hasattr(middleware, "__call__")
-        or middleware is SentryLitestarASGIMiddleware
+        or middleware is LitestarASGIMiddleware
     ):
         return middleware
 
@@ -172,14 +172,14 @@ def enable_span_for_middleware(middleware: "Middleware") -> "Middleware":
         with bugtracking.start_span(
             name=middleware_name,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.MIDDLEWARE,
-                ATTRIBUTE.SENTRY_ORIGIN: LitestarIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.MIDDLEWARE,
+                ATTRIBUTE.BUGTRACK_ORIGIN: LitestarIntegration.origin,
             },
         ) as middleware_span:
             middleware_span.set_attribute(ATTRIBUTE.MIDDLEWARE_NAME, middleware_name)
 
             # Creating spans for the "receive" callback
-            async def _sentry_receive(
+            async def _bugtrack_receive(
                 *args: "Any", **kwargs: "Any"
             ) -> "Union[HTTPReceiveMessage, WebSocketReceiveMessage]":
                 if client.get_integration(LitestarIntegration) is None:
@@ -189,19 +189,19 @@ def enable_span_for_middleware(middleware: "Middleware") -> "Middleware":
                 with bugtracking.start_span(
                     name=getattr(receive, "__qualname__", str(receive)),
                     attributes={
-                        ATTRIBUTE.SENTRY_OP: OP.MIDDLEWARE,
-                        ATTRIBUTE.SENTRY_ORIGIN: LitestarIntegration.origin,
+                        ATTRIBUTE.BUGTRACK_OP: OP.MIDDLEWARE,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: LitestarIntegration.origin,
                     },
                 ) as span:
                     span.set_attribute(ATTRIBUTE.MIDDLEWARE_NAME, middleware_name)
                     return await receive(*args, **kwargs)
 
             receive_name = getattr(receive, "__name__", str(receive))
-            receive_patched = receive_name == "_sentry_receive"
-            new_receive = _sentry_receive if not receive_patched else receive
+            receive_patched = receive_name == "_bugtrack_receive"
+            new_receive = _bugtrack_receive if not receive_patched else receive
 
             # Creating spans for the "send" callback
-            async def _sentry_send(message: "Message") -> None:
+            async def _bugtrack_send(message: "Message") -> None:
                 if client.get_integration(LitestarIntegration) is None:
                     return await send(message)
                 if bugtracking.get_current_span() is None:
@@ -209,16 +209,16 @@ def enable_span_for_middleware(middleware: "Middleware") -> "Middleware":
                 with bugtracking.start_span(
                     name=getattr(send, "__qualname__", str(send)),
                     attributes={
-                        ATTRIBUTE.SENTRY_OP: OP.MIDDLEWARE,
-                        ATTRIBUTE.SENTRY_ORIGIN: LitestarIntegration.origin,
+                        ATTRIBUTE.BUGTRACK_OP: OP.MIDDLEWARE,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: LitestarIntegration.origin,
                     },
                 ) as span:
                     span.set_attribute(ATTRIBUTE.MIDDLEWARE_NAME, middleware_name)
                     return await send(message)
 
             send_name = getattr(send, "__name__", str(send))
-            send_patched = send_name == "_sentry_send"
-            new_send = _sentry_send if not send_patched else send
+            send_patched = send_name == "_bugtrack_send"
+            new_send = _bugtrack_send if not send_patched else send
 
             return await old_call(self, scope, new_receive, new_send)
 
@@ -243,7 +243,7 @@ def patch_http_route_handle() -> None:
         if client.get_integration(LitestarIntegration) is None:
             return await old_handle(self, scope, receive, send)
 
-        sentry_scope = bugtracking.get_isolation_scope()
+        bugtrack_scope = bugtracking.get_isolation_scope()
         request: "Request[Any, Any]" = scope["app"].request_class(
             scope=scope, receive=receive, send=send
         )
@@ -275,7 +275,7 @@ def patch_http_route_handle() -> None:
             source = SegmentNameSource.ROUTE
 
         bugtracking.set_transaction_name(name, source)
-        sentry_scope.set_transaction_name(name, source)
+        bugtrack_scope.set_transaction_name(name, source)
 
         def event_processor(event: "Event", _: "Hint") -> "Event":
             request_info = event.get("request", {})
@@ -298,8 +298,8 @@ def patch_http_route_handle() -> None:
             event["request"] = deepcopy(request_info)
             return event
 
-        sentry_scope._name = LitestarIntegration.identifier
-        sentry_scope.add_event_processor(event_processor)
+        bugtrack_scope._name = LitestarIntegration.identifier
+        bugtrack_scope.add_event_processor(event_processor)
 
         return await old_handle(self, scope, receive, send)
 
@@ -325,8 +325,8 @@ def exception_handler(exc: Exception, scope: "LitestarScope") -> None:
         user_info = retrieve_user_from_scope(scope)
 
     if user_info and isinstance(user_info, dict):
-        sentry_scope = bugtracking.get_isolation_scope()
-        sentry_scope.set_user(user_info)
+        bugtrack_scope = bugtracking.get_isolation_scope()
+        bugtrack_scope.set_user(user_info)
 
     if isinstance(exc, HTTPException):
         integration = bugtracking.get_client().get_integration(LitestarIntegration)

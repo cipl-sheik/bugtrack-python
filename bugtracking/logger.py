@@ -1,9 +1,9 @@
-# NOTE: this is the logger sentry exposes to users, not some generic logger.
+# NOTE: this is the logger bugtrack exposes to users, not some generic logger.
 import functools
 import time
 from typing import TYPE_CHECKING, Any
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.utils import capture_internal_exceptions, format_attribute
@@ -40,7 +40,7 @@ def _capture_log(
     :param template: The log message. Can contain named placeholders, such as
         ``"User {user_id} logged in"``, that are filled from ``kwargs``.
     :param kwargs: Values for the placeholders. These are also attached to the
-        log as ``sentry.message.parameter.<name>`` attributes. Pass a dict as
+        log as ``bugtrack.message.parameter.<name>`` attributes. Pass a dict as
         ``attributes`` to attach custom attributes to the log.
 
     Example:
@@ -59,11 +59,11 @@ def _capture_log(
             attributes[attribute] = format_attribute(value)
 
     for k, v in kwargs.items():
-        attributes[f"sentry.message.parameter.{k}"] = format_attribute(v)
+        attributes[f"bugtrack.message.parameter.{k}"] = format_attribute(v)
 
     if kwargs:
         # only attach template if there are parameters
-        attributes[ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE] = format_attribute(template)
+        attributes[ATTRIBUTE.BUGTRACK_MESSAGE_TEMPLATE] = format_attribute(template)
 
         with capture_internal_exceptions():
             body = template.format_map(_dict_default_key(kwargs))

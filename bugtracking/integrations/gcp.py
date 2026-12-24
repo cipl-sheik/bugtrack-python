@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from os import environ
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -25,7 +25,7 @@ from bugtracking.utils import (
 )
 
 # Constants
-TIMEOUT_WARNING_BUFFER = 1.5  # Buffer time required to send timeout warning to Sentry
+TIMEOUT_WARNING_BUFFER = 1.5  # Buffer time required to send timeout warning to AppRadar
 MILLIS_TO_SECONDS = 1000.0
 
 if TYPE_CHECKING:
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 def _wrap_func(func: "F") -> "F":
     @functools.wraps(func)
-    def sentry_func(
+    def bugtrack_func(
         functionhandler: "Any", gcp_event: "Any", *args: "Any", **kwargs: "Any"
     ) -> "Any":
         client = bugtracking.get_client()
@@ -141,9 +141,9 @@ def _wrap_func(func: "F") -> "F":
                 name=function_name,
                 parent_span=None,
                 attributes={
-                    ATTRIBUTE.SENTRY_OP: OP.FUNCTION_GCP,
-                    ATTRIBUTE.SENTRY_ORIGIN: GcpIntegration.origin,
-                    ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.COMPONENT,
+                    ATTRIBUTE.BUGTRACK_OP: OP.FUNCTION_GCP,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: GcpIntegration.origin,
+                    ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.COMPONENT,
                     ATTRIBUTE.CLOUD_PROVIDER: CLOUD_PROVIDER.GCP,
                     ATTRIBUTE.FAAS_NAME: function_name,
                     **header_attributes,
@@ -154,11 +154,11 @@ def _wrap_func(func: "F") -> "F":
                     return func(functionhandler, gcp_event, *args, **kwargs)
                 except Exception:
                     exc_info = sys.exc_info()
-                    sentry_event, hint = event_from_exception(
+                    bugtrack_event, hint = event_from_exception(
                         exc_info,
                         mechanism={"type": "gcp", "handled": False},
                     )
-                    bugtracking.capture_event(sentry_event, hint=hint)
+                    bugtracking.capture_event(bugtrack_event, hint=hint)
                     reraise(*exc_info)
                 finally:
                     if timeout_thread:
@@ -166,7 +166,7 @@ def _wrap_func(func: "F") -> "F":
                     # Flush out the event queue
                     client.flush()
 
-    return sentry_func  # type: ignore
+    return bugtrack_func  # type: ignore
 
 
 class GcpIntegration(Integration):

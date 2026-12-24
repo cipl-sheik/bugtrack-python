@@ -423,7 +423,7 @@ class ThreadContinuousScheduler(ContinuousScheduler):
     """
 
     mode: "ContinuousProfilerMode" = "thread"
-    name = "sentry.profiler.ThreadContinuousScheduler"
+    name = "bugtrack.profiler.ThreadContinuousScheduler"
 
     def __init__(
         self,

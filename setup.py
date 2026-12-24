@@ -2,10 +2,6 @@
 
 """
 ciplnew-bugtracking - AppRadar SDK for Python
-=============================================
-
-Fork of Sentry-Python (https://github.com/getsentry/sentry-python, MIT) that
-reports errors to an AppRadar bug-tracking project.
 """
 
 import os
@@ -16,7 +12,7 @@ here = os.path.abspath(os.path.dirname(__file__))
 
 
 def get_file_text(file_name):
-    with open(os.path.join(here, file_name)) as in_file:
+    with open(os.path.join(here, file_name), encoding="utf-8") as in_file:
         return in_file.read()
 
 
@@ -25,27 +21,19 @@ setup(
     version="3.1.0",
     author="CIPL",
     url="https://appradar.colanapps.in",
-    project_urls={
-        "Upstream": "https://github.com/getsentry/sentry-python",
-    },
-    description="Python SDK for AppRadar bug tracking (fork of sentry-python)",
+    description="Python SDK for AppRadar bug tracking",
     long_description=get_file_text("README.md"),
     long_description_content_type="text/markdown",
     packages=find_packages(exclude=("tests", "tests.*")),
-    # PEP 561
-    package_data={"bugtracking": ["py.typed"]},
+    package_data={"bugtracking": ["py.typed", "_conventions/py.typed"]},
     zip_safe=False,
     license_expression="MIT",
     python_requires=">=3.7",
     install_requires=[
         "urllib3>=1.26.11",
         "certifi",
-        "sentry-conventions>=0.38.0",
     ],
     extras_require={
-        # Only add an extra if our integration needs something additional to
-        # work with the framework (a dependency or an extra). For instance,
-        # our Flask integration has a hard dependency on blinker.
         "asyncio": ["httpcore[asyncio]==1.*"],
         "flask": ["flask", "blinker>=1.1", "markupsafe"],
         "grpcio": ["grpcio>=1.21.1", "protobuf>=3.8.0"],

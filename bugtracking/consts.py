@@ -8,7 +8,7 @@ DEFAULT_MAX_VALUE_LENGTH = None
 DEFAULT_MAX_STACK_FRAMES = 100
 DEFAULT_ADD_FULL_STACK = False
 
-_SENTRY_HEADER_NAMES = frozenset(("baggage", "sentry-trace"))
+_BUGTRACK_HEADER_NAMES = frozenset(("baggage", "bugtrack-trace"))
 
 
 # Also needs to be at the top to prevent circular import
@@ -90,7 +90,7 @@ class SPANNAME:
 class SPANDATA:
     """
     Additional information describing the type of the span.
-    See: https://develop.sentry.dev/sdk/performance/span-data-conventions/
+    See: https://appradar.colanapps.in/sdk/performance/span-data-conventions/
     """
 
     AI_CITATIONS = "ai.citations"
@@ -1397,19 +1397,19 @@ class SPANDATA:
     Example: "a1b2c3d4e5f6"
     """
 
-    SENTRY_DIST = "sentry.dist"
+    BUGTRACK_DIST = "bugtrack.dist"
     """
-    The Sentry dist.
+    The AppRadar dist.
     Example: "1.0"
     """
 
-    SENTRY_ENVIRONMENT = "sentry.environment"
+    BUGTRACK_ENVIRONMENT = "bugtrack.environment"
     """
-    The Sentry environment.
+    The AppRadar environment.
     Example: "prod"
     """
 
-    SENTRY_IS_LOCALHOST = "sentry.is_localhost"
+    BUGTRACK_IS_LOCALHOST = "bugtrack.is_localhost"
     """
     Indicates whether a telemetry item was sent on a host, device or browser on
     a localhost URL or IP address.
@@ -1417,61 +1417,61 @@ class SPANDATA:
     Used in inbound filters.
     """
 
-    SENTRY_KIND = "sentry.kind"
+    BUGTRACK_KIND = "bugtrack.kind"
     """
     Used to clarify the relationship between parents and children, or to distinguish between spans, e.g. a `server` and `client` span with the same name.
     Example: "client", "server", "producer", "consumer", "internal"
     """
 
-    SENTRY_LINK_TYPE = "sentry.link.type"
+    BUGTRACK_LINK_TYPE = "bugtrack.link.type"
     """
     Set on a span link. Describes the relationship between the span and the linked span.
     Example: "message_origin"
     """
 
-    SENTRY_OP = "sentry.op"
+    BUGTRACK_OP = "bugtrack.op"
     """
     The operation of a span.
     Example: "http.client"
     """
 
-    SENTRY_ORIGIN = "sentry.origin"
+    BUGTRACK_ORIGIN = "bugtrack.origin"
     """
     The origin of the instrumentation (e.g. span, log, etc.)
     Example: "auto.http.otel.fastify"
     """
 
-    SENTRY_RELEASE = "sentry.release"
+    BUGTRACK_RELEASE = "bugtrack.release"
     """
-    The Sentry release.
+    The AppRadar release.
     Example: "1.2.3"
     """
 
-    SENTRY_PLATFORM = "sentry.platform"
+    BUGTRACK_PLATFORM = "bugtrack.platform"
     """
     The sdk platform that generated the event.
     Example: "python"
     """
 
-    SENTRY_SDK_NAME = "sentry.sdk.name"
+    BUGTRACK_SDK_NAME = "bugtrack.sdk.name"
     """
     The name of the SDK.
     Example: "python"
     """
 
-    SENTRY_SDK_VERSION = "sentry.sdk.version"
+    BUGTRACK_SDK_VERSION = "bugtrack.sdk.version"
     """
     The SDK version.
     Example: "1.2.3"
     """
 
-    SENTRY_SDK_INTEGRATIONS = "sentry.sdk.integrations"
+    BUGTRACK_SDK_INTEGRATIONS = "bugtrack.sdk.integrations"
     """
     A list of names identifying enabled integrations.
     Example: ["AtexitIntegration", "StdlibIntegration"]
     """
 
-    SENTRY_SEGMENT_NAME_SOURCE = "sentry.segment.name.source"
+    BUGTRACK_SEGMENT_NAME_SOURCE = "bugtrack.segment.name.source"
     """
     The source of the segment span name. Should only be set on segment spans.
     Example: "route", "component", "view", "task", "custom", "url"
@@ -1648,7 +1648,7 @@ class ClientConstructor:
         org_id: "Optional[str]" = None,
         strict_trace_continuation: bool = False,
     ) -> None:
-        """Initialize the Sentry SDK with the given parameters. All parameters described here can be used in a call to `bugtracking.init()`.
+        """Initialize the AppRadar SDK with the given parameters. All parameters described here can be used in a call to `bugtracking.init()`.
 
         :param dsn: The DSN tells the SDK where to send the events.
 
@@ -1656,7 +1656,7 @@ class ClientConstructor:
 
             The `dsn` config option takes precedence over the environment variable.
 
-            Learn more about `DSN utilization <https://docs.sentry.io/product/sentry-basics/dsn-explainer/#dsn-utilization>`_.
+            Learn more about `DSN utilization <https://docs.appradar.colanapps.in/product/bugtrack-basics/dsn-explainer/#dsn-utilization>`_.
 
         :param debug: Turns debug mode on or off.
 
@@ -1673,15 +1673,15 @@ class ClientConstructor:
             If not set, the SDK will try to automatically configure a release out of the box but it's a better idea to
             manually set it to guarantee that the release is in sync with your deploy integrations.
 
-            Release names are strings, but some formats are detected by Sentry and might be rendered differently.
+            Release names are strings, but some formats are detected by AppRadar and might be rendered differently.
 
-            See `the releases documentation <https://docs.sentry.io/platforms/python/configuration/releases/>`_ to learn how the SDK tries to
+            See `the releases documentation <https://docs.appradar.colanapps.in/platforms/python/configuration/releases/>`_ to learn how the SDK tries to
             automatically configure a release.
 
             The `release` config option takes precedence over the environment variable.
 
-            Learn more about how to send release data so Sentry can tell you about regressions between releases and
-            identify the potential source in `the product documentation <https://docs.sentry.io/product/releases/>`_.
+            Learn more about how to send release data so AppRadar can tell you about regressions between releases and
+            identify the potential source in `the product documentation <https://docs.appradar.colanapps.in/product/releases/>`_.
 
         :param environment: Sets the environment. This string is freeform and set to `production` by default.
 
@@ -1706,18 +1706,18 @@ class ClientConstructor:
         :param error_sampler: Dynamically configures the sample rate for error events on a per-event basis.
 
             This configuration option accepts a function, which takes two parameters (the `event` and the `hint`), and
-            which returns a boolean (indicating whether the event should be sent to Sentry) or a floating-point number
+            which returns a boolean (indicating whether the event should be sent to AppRadar) or a floating-point number
             between `0.0` and `1.0`, inclusive.
 
-            The number indicates the probability the event is sent to Sentry; the SDK will randomly decide whether to
+            The number indicates the probability the event is sent to AppRadar; the SDK will randomly decide whether to
             send the event with the given probability.
 
             If this configuration option is specified, the `sample_rate` option is ignored.
 
-        :param ignore_errors: A list of exception class names that shouldn't be sent to Sentry.
+        :param ignore_errors: A list of exception class names that shouldn't be sent to AppRadar.
 
             Errors that are an instance of these exceptions or a subclass of them, will be filtered out before they're
-            sent to Sentry.
+            sent to AppRadar.
 
             By default, all errors are sent.
 
@@ -1725,7 +1725,7 @@ class ClientConstructor:
 
             This defaults to `100`, but you can set this to any number.
 
-            However, you should be aware that Sentry has a `maximum payload size <https://develop.sentry.dev/sdk/data-model/envelopes/#size-limits>`_
+            However, you should be aware that AppRadar has a `maximum payload size <https://appradar.colanapps.in/sdk/data-model/envelopes/#size-limits>`_
             and any events exceeding that payload size will be dropped.
 
         :param attach_stacktrace: When enabled, stack traces are automatically attached to all messages logged.
@@ -1735,7 +1735,7 @@ class ClientConstructor:
 
             This option means that stack traces appear next to all log messages.
 
-            Grouping in Sentry is different for events with stack traces and without. As a result, you will get new
+            Grouping in AppRadar is different for events with stack traces and without. As a result, you will get new
             groups as you enable or disable this flag for certain events.
 
         :param data_collection: Structured configuration controlling what data integrations collect
@@ -1751,13 +1751,13 @@ class ClientConstructor:
                     data_collection={"user_info": False, "http_bodies": []},
                 )
 
-            See https://docs.sentry.io/platforms/python/configuration/options/#data_collection for more details.
+            See https://docs.appradar.colanapps.in/platforms/python/configuration/options/#data_collection for more details.
 
-        :param add_full_stack: When capturing errors, Sentry stack traces typically only include frames that start the
+        :param add_full_stack: When capturing errors, AppRadar stack traces typically only include frames that start the
             moment an error occurs.
 
             But if the `add_full_stack` option is enabled (set to `True`), all frames from the start of execution will
-            be included in the stack trace sent to Sentry.
+            be included in the stack trace sent to AppRadar.
 
         :param max_stack_frames: This option limits the number of stack frames that will be captured when
             `add_full_stack` is enabled.
@@ -1778,12 +1778,12 @@ class ClientConstructor:
 
             This option takes precedence over `in_app_exclude`.
 
-            Sentry differentiates stack frames that are directly related to your application ("in application") from
+            AppRadar differentiates stack frames that are directly related to your application ("in application") from
             stack frames that come from other packages such as the standard library, frameworks, or other dependencies.
 
             The application package is automatically marked as `inApp`.
 
-            The difference is visible in [sentry.io](https://sentry.io), where only the "in application" frames are
+            The difference is visible in [appradar.colanapps.in](https://appradar.colanapps.in), where only the "in application" frames are
             displayed by default.
 
         :param in_app_exclude: A list of string prefixes of module names that do not belong to the app, but rather to
@@ -1800,9 +1800,9 @@ class ClientConstructor:
             - `small`: Only small request bodies will be captured. The cutoff for small depends on the SDK (typically
               4KB).
             - `medium`: Medium and small requests will be captured (typically 10KB).
-            - `always`: The SDK will always capture the request body as long as Sentry can make sense of it.
+            - `always`: The SDK will always capture the request body as long as AppRadar can make sense of it.
 
-            Please note that the Sentry server [limits HTTP request body size](https://develop.sentry.dev/sdk/
+            Please note that the AppRadar server [limits HTTP request body size](https://appradar.colanapps.in/sdk/
             expected-features/data-handling/#variable-size). The server always enforces its size limit, regardless of
             how you configure this option.
 
@@ -1810,17 +1810,17 @@ class ClientConstructor:
             will be truncated.
 
             WARNING: If the value you set for this is exceptionally large, the event may exceed 1 MiB and will be
-            dropped by Sentry.
+            dropped by AppRadar.
 
         :param ca_certs: A path to an alternative CA bundle file in PEM-format.
 
         :param send_client_reports: Set this boolean to `False` to disable sending of client reports.
 
-            Client reports allow the client to send status reports about itself to Sentry, such as information about
+            Client reports allow the client to send status reports about itself to AppRadar, such as information about
             events that were dropped before being sent.
 
         :param integrations: List of integrations to enable in addition to `auto-enabling integrations (overview)
-            <https://docs.sentry.io/platforms/python/integrations>`_.
+            <https://docs.appradar.colanapps.in/platforms/python/integrations>`_.
 
             This setting can be used to override the default config options for a specific auto-enabling integration
             or to add an integration that is not auto-enabled.
@@ -1828,17 +1828,17 @@ class ClientConstructor:
         :param disabled_integrations: List of integrations that will be disabled.
 
             This setting can be used to explicitly turn off specific `auto-enabling integrations (list)
-            <https://docs.sentry.io/platforms/python/integrations/#available-integrations>`_ or
-            `default <https://docs.sentry.io/platforms/python/integrations/default-integrations/>`_ integrations.
+            <https://docs.appradar.colanapps.in/platforms/python/integrations/#available-integrations>`_ or
+            `default <https://docs.appradar.colanapps.in/platforms/python/integrations/default-integrations/>`_ integrations.
 
         :param auto_enabling_integrations: Configures whether `auto-enabling integrations (configuration)
-            <https://docs.sentry.io/platforms/python/integrations/#available-integrations>`_ should be enabled.
+            <https://docs.appradar.colanapps.in/platforms/python/integrations/#available-integrations>`_ should be enabled.
 
             When set to `False`, no auto-enabling integrations will be enabled by default, even if the corresponding
             framework/library is detected.
 
         :param default_integrations: Configures whether `default integrations
-            <https://docs.sentry.io/platforms/python/integrations/default-integrations/>`_ should be enabled.
+            <https://docs.appradar.colanapps.in/platforms/python/integrations/default-integrations/>`_ should be enabled.
 
             Setting `default_integrations` to `False` disables all default integrations **as well as all auto-enabling
             integrations**, unless they are specifically added in the `integrations` option, described above.
@@ -1869,10 +1869,10 @@ class ClientConstructor:
         :param transport_queue_size: The maximum number of events that will be queued before the transport is forced to
             flush.
 
-        :param transport_compression: Whether to compress the data the SDK sends to Sentry.
+        :param transport_compression: Whether to compress the data the SDK sends to AppRadar.
 
             The SDK uses zstd on Python 3.14+, Brotli if the `brotli` package is installed, and gzip otherwise. If
-            Sentry rejects zstd or Brotli, for example on a self-hosted Relay older than 24.10.0, the SDK switches to
+            AppRadar rejects zstd or Brotli, for example on a self-hosted Relay older than 24.10.0, the SDK switches to
             gzip.
 
         :param http_proxy: When set, a proxy can be configured that should be used for outbound requests.
@@ -1893,7 +1893,7 @@ class ClientConstructor:
 
         :param shutdown_timeout: Controls how many seconds to wait before shutting down.
 
-            Sentry SDKs send events from a background queue. This queue is given a certain amount to drain pending
+            AppRadar SDKs send events from a background queue. This queue is given a certain amount to drain pending
             events. The default is SDK specific but typically around two seconds.
 
             Setting this value too low may cause problems for sending events from command line applications.
@@ -1915,13 +1915,13 @@ class ClientConstructor:
 
         :param socket_options: An optional list of socket options to use.
 
-            These provide fine-grained, low-level control over the way the SDK connects to Sentry.
+            These provide fine-grained, low-level control over the way the SDK connects to AppRadar.
 
             If provided, the options will override the default `urllib3` `socket options
             <https://urllib3.readthedocs.io/en/stable/reference/urllib3.connection.html#urllib3.connection.HTTPConnection>`_.
 
         :param traces_sample_rate: A number between `0` and `1`, controlling the percentage chance a given service span
-            will be sent to Sentry.
+            will be sent to AppRadar.
 
             (`0` represents 0% while `1` represents 100%.) Applies equally to all service spans created in the app.
 
@@ -1929,7 +1929,7 @@ class ClientConstructor:
 
             If `traces_sample_rate` is `0`, this means that no new traces will be created. However, if you have
             another service (for example a JS frontend) that makes requests to your service that include trace
-            information, those traces will be continued and thus spans will be sent to Sentry.
+            information, those traces will be continued and thus spans will be sent to AppRadar.
 
             If you want to disable all tracing you need to set `traces_sample_rate=None`. In this case, no new traces
             will be started and no incoming traces will be continued.
@@ -1939,7 +1939,7 @@ class ClientConstructor:
             This option only exists for backwards compatibility with 2.x and has no effect.
 
         :param traces_sampler: A function responsible for determining the percentage chance a given service span will be
-            sent to Sentry.
+            sent to AppRadar.
 
             It will automatically be passed information about the service span and the context in which it's being
             created, and must return a number between `0` (0% chance of being sent) and `1` (100% chance of being
@@ -1950,7 +1950,7 @@ class ClientConstructor:
             Either this or `traces_sample_rate` must be defined to enable tracing.
 
         :param trace_propagation_targets: An optional property that controls which downstream services receive tracing
-            data, in the form of a `sentry-trace` and a `baggage` header attached to any outgoing HTTP requests.
+            data, in the form of a `bugtrack-trace` and a `baggage` header attached to any outgoing HTTP requests.
 
             The option may contain a list of strings or regex against which the URLs of outgoing requests are matched.
 
@@ -1972,7 +1972,7 @@ class ClientConstructor:
             This is a convenient option, making it possible to have one central place for configuring what functions
             to trace, instead of having custom instrumentation scattered all over your code base.
 
-            To learn more, see the `Custom Instrumentation <https://docs.sentry.io/platforms/python/tracing/instrumentation/custom-instrumentation/#define-span-creation-in-a-central-place>`_ documentation.
+            To learn more, see the `Custom Instrumentation <https://docs.appradar.colanapps.in/platforms/python/tracing/instrumentation/custom-instrumentation/#define-span-creation-in-a-central-place>`_ documentation.
 
         :param enable_backpressure_handling: When enabled, a new monitor thread will be spawned to perform health
             checks on the SDK.
@@ -2001,9 +2001,9 @@ class ClientConstructor:
         :param custom_repr: A custom `repr <https://docs.python.org/3/library/functions.html#repr>`_ function to run
             while serializing an object.
 
-            Use this to control how your custom objects and classes are visible in Sentry.
+            Use this to control how your custom objects and classes are visible in AppRadar.
 
-            Return a string for that repr value to be used or `None` to continue serializing how Sentry would have
+            Return a string for that repr value to be used or `None` to continue serializing how AppRadar would have
             done it anyway.
 
         :param profiler_mode:
@@ -2017,12 +2017,12 @@ class ClientConstructor:
         :param spotlight:
 
         :param before_send_log: An optional function to modify or filter out logs
-            before they're sent to Sentry. Any modifications to the log in this
+            before they're sent to AppRadar. Any modifications to the log in this
             function will be retained. If the function returns None, the log will
-            not be sent to Sentry.
+            not be sent to AppRadar.
 
         :param strict_trace_continuation: If set to `True`, the SDK will only continue a trace if the `org_id` of the incoming trace found in the
-           `baggage` header matches the `org_id` of the current Sentry client and only if BOTH are present.
+           `baggage` header matches the `org_id` of the current AppRadar client and only if BOTH are present.
 
             If set to `False`, consistency of `org_id` will only be enforced if both are present. If either are missing, the trace will be continued.
 
@@ -2034,13 +2034,13 @@ class ClientConstructor:
             but you can provide it explicitly for self-hosted and Relay setups. This value is used for
             trace propagation and for features like `strict_trace_continuation`.
 
-        :param before_send_span: An optional function to modify spans before they're sent to Sentry.
+        :param before_send_span: An optional function to modify spans before they're sent to AppRadar.
             Modifications to the span's attributes and name will be retained. Unlike ``before_send_log``
             and ``before_send_metric``, spans cannot be dropped by returning None.
 
         :param before_send_check_in: An optional function to modify or filter out cron check-ins before they're
-            sent to Sentry. Check-ins don't go through `before_send`. Any modifications to the check-in in this
-            function will be retained. If the function returns None, the check-in will not be sent to Sentry.
+            sent to AppRadar. Check-ins don't go through `before_send`. Any modifications to the check-in in this
+            function will be retained. If the function returns None, the check-in will not be sent to AppRadar.
 
         :param ignore_spans: A sequence of span-matching rules. Matching spans are ignored.
 

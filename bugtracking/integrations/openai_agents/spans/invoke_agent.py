@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.ai.utils import (
@@ -27,8 +27,8 @@ def invoke_agent_span(
     span = bugtracking.start_span(
         name=f"invoke_agent {agent.name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.GEN_AI_INVOKE_AGENT,
-            ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+            ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_INVOKE_AGENT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
             ATTRIBUTE.GEN_AI_OPERATION_NAME: "invoke_agent",
         },
     )
@@ -86,6 +86,6 @@ def update_invoke_agent_span(
         set_data_normalized(span, ATTRIBUTE.GEN_AI_RESPONSE_TEXT, output, unpack=False)
 
     # Add conversation ID from agent
-    conv_id = getattr(agent, "_sentry_conversation_id", None)
+    conv_id = getattr(agent, "_bugtrack_conversation_id", None)
     if conv_id:
         span.set_attribute(ATTRIBUTE.GEN_AI_CONVERSATION_ID, conv_id)

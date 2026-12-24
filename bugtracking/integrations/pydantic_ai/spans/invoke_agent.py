@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.ai.utils import (
@@ -43,8 +43,8 @@ def invoke_agent_span(
     span = bugtracking.start_span(
         name=f"invoke_agent {name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.GEN_AI_INVOKE_AGENT,
-            ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+            ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_INVOKE_AGENT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
             ATTRIBUTE.GEN_AI_OPERATION_NAME: "invoke_agent",
         },
     )

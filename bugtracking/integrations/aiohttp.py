@@ -2,10 +2,10 @@ import sys
 import weakref
 from functools import wraps
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
-from bugtracking.consts import _SENTRY_HEADER_NAMES, OP, SPANDATA
+from bugtracking.consts import _BUGTRACK_HEADER_NAMES, OP, SPANDATA
 from bugtracking.data_collection import (
     _apply_data_collection_filtering_to_query_string,
 )
@@ -24,7 +24,7 @@ from bugtracking.scope import Scope
 from bugtracking.sessions import track_session
 from bugtracking.traces import (
     BAGGAGE_HEADER_NAME,
-    SENTRY_TRACE_HEADER_NAME,
+    BUGTRACK_TRACE_HEADER_NAME,
     SegmentNameSource,
     Span,
     SpanStatus,
@@ -101,7 +101,7 @@ class AioHttpIntegration(Integration):
 
         old_handle = Application._handle
 
-        async def sentry_app_handle(
+        async def bugtrack_app_handle(
             self: "Any", request: "Request", *args: "Any", **kwargs: "Any"
         ) -> "Any":
             client = bugtracking.get_client()
@@ -120,7 +120,7 @@ class AioHttpIntegration(Integration):
                     scope.add_event_processor(_make_request_processor(weak_request))
 
                     scope.set_attribute(
-                        ATTRIBUTE.SENTRY_IS_LOCALHOST,
+                        ATTRIBUTE.BUGTRACK_IS_LOCALHOST,
                         _is_localhost(
                             client_ip=_get_client_ip(request),
                             host_header=request.headers.get("Host"),
@@ -184,9 +184,9 @@ class AioHttpIntegration(Integration):
                         # resolver did not find a route or died trying.
                         name="generic AIOHTTP request",
                         attributes={
-                            ATTRIBUTE.SENTRY_OP: OP.HTTP_SERVER,
-                            ATTRIBUTE.SENTRY_ORIGIN: AioHttpIntegration.origin,
-                            ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.ROUTE.value,
+                            ATTRIBUTE.BUGTRACK_OP: OP.HTTP_SERVER,
+                            ATTRIBUTE.BUGTRACK_ORIGIN: AioHttpIntegration.origin,
+                            ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.ROUTE.value,
                             ATTRIBUTE.HTTP_REQUEST_METHOD: request.method,
                             **url_attributes,
                             **client_address_attributes,
@@ -244,12 +244,12 @@ class AioHttpIntegration(Integration):
 
                         return response
 
-        Application._handle = sentry_app_handle  # type: ignore[method-assign]
+        Application._handle = bugtrack_app_handle  # type: ignore[method-assign]
 
         old_urldispatcher_resolve = UrlDispatcher.resolve
 
         @wraps(old_urldispatcher_resolve)
-        async def sentry_urldispatcher_resolve(
+        async def bugtrack_urldispatcher_resolve(
             self: "UrlDispatcher", request: "Request"
         ) -> "UrlMappingMatchInfo":
             rv = await old_urldispatcher_resolve(self, request)
@@ -275,7 +275,7 @@ class AioHttpIntegration(Integration):
 
             return rv
 
-        UrlDispatcher.resolve = sentry_urldispatcher_resolve  # type: ignore[method-assign]
+        UrlDispatcher.resolve = bugtrack_urldispatcher_resolve  # type: ignore[method-assign]
 
         old_client_session_init = ClientSession.__init__
 
@@ -316,8 +316,8 @@ def create_trace_config() -> "TraceConfig":
 
         span: "Optional[Span]" = None
         attributes: "Attributes" = {
-            ATTRIBUTE.SENTRY_OP: OP.HTTP_CLIENT,
-            ATTRIBUTE.SENTRY_ORIGIN: AioHttpIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.HTTP_CLIENT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: AioHttpIntegration.origin,
             ATTRIBUTE.HTTP_REQUEST_METHOD: method,
         }
         if parsed_url is not None:
@@ -346,20 +346,20 @@ def create_trace_config() -> "TraceConfig":
             span = bugtracking.start_span(name=span_name, attributes=attributes)
 
         if should_propagate_trace(client, str(params.url)):
-            # existing `sentry-trace`: skip so it is not duplicated.
+            # existing `bugtrack-trace`: skip so it is not duplicated.
             headers_to_skip: "set[str]" = set()
-            if SENTRY_TRACE_HEADER_NAME in params.headers:
-                headers_to_skip.add(SENTRY_TRACE_HEADER_NAME)
+            if BUGTRACK_TRACE_HEADER_NAME in params.headers:
+                headers_to_skip.add(BUGTRACK_TRACE_HEADER_NAME)
 
-            # `baggage` with Sentry members (e.g. merged by the boto3 integration
-            # before signing): skip so Sentry members are not duplicated.
+            # `baggage` with AppRadar members (e.g. merged by the boto3 integration
+            # before signing): skip so AppRadar members are not duplicated.
             with capture_internal_exceptions():
                 baggage = params.headers.get(BAGGAGE_HEADER_NAME)
                 if baggage:
                     if isinstance(baggage, bytes):
                         baggage = baggage.decode("latin-1")
                     if any(
-                        Baggage.SENTRY_PREFIX_REGEX.match(item.strip())
+                        Baggage.BUGTRACK_PREFIX_REGEX.match(item.strip())
                         for item in baggage.split(",")
                     ):
                         headers_to_skip.add(BAGGAGE_HEADER_NAME)
@@ -375,9 +375,9 @@ def create_trace_config() -> "TraceConfig":
                             authorization
                         )
                     )
-                    # skip signed `sentry-trace` and `baggage`.
+                    # skip signed `bugtrack-trace` and `baggage`.
                     headers_to_skip.update(
-                        _SENTRY_HEADER_NAMES.intersection(signed_headers)
+                        _BUGTRACK_HEADER_NAMES.intersection(signed_headers)
                     )
 
                 # presigned URLs list signed names in the query string.
@@ -385,7 +385,7 @@ def create_trace_config() -> "TraceConfig":
                     _get_aws_sigv4_signed_headers_from_url_query_string(str(params.url))
                 )
                 headers_to_skip.update(
-                    _SENTRY_HEADER_NAMES.intersection(query_signed_headers)
+                    _BUGTRACK_HEADER_NAMES.intersection(query_signed_headers)
                 )
 
             for (
@@ -394,7 +394,7 @@ def create_trace_config() -> "TraceConfig":
             ) in bugtracking.get_current_scope().iter_trace_propagation_headers(
                 span=span
             ):
-                # skip signed headers and an existing `sentry-trace`.
+                # skip signed headers and an existing `bugtrack-trace`.
                 if key.lower() in headers_to_skip:
                     logger.debug(
                         "[Tracing] Not adding `{key}` header to outgoing request "
@@ -416,8 +416,8 @@ def create_trace_config() -> "TraceConfig":
                 else:
                     params.headers[key] = value
 
-        trace_config_ctx._sentry_span = span
-        trace_config_ctx._sentry_breadcrumb = breadcrumb
+        trace_config_ctx._bugtrack_span = span
+        trace_config_ctx._bugtrack_breadcrumb = breadcrumb
 
     async def on_request_end(
         session: "ClientSession",
@@ -426,7 +426,7 @@ def create_trace_config() -> "TraceConfig":
     ) -> None:
         status = int(params.response.status)
 
-        breadcrumb = getattr(trace_config_ctx, "_sentry_breadcrumb", None)
+        breadcrumb = getattr(trace_config_ctx, "_bugtrack_breadcrumb", None)
         if breadcrumb is not None:
             breadcrumb.update(
                 {
@@ -441,7 +441,7 @@ def create_trace_config() -> "TraceConfig":
                 breadcrumb,
             )
 
-        span = getattr(trace_config_ctx, "_sentry_span", None)
+        span = getattr(trace_config_ctx, "_bugtrack_span", None)
         if span is None:
             return
 

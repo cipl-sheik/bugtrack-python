@@ -16,7 +16,7 @@ class AnnotatedValue:
     Meta information for a data field in the event payload.
     This is to tell Relay that we have tampered with the fields value.
     See:
-    https://github.com/getsentry/relay/blob/be12cd49a0f06ea932ed9b9f93a655de5d6ad6d1/relay-general/src/types/meta.rs#L407-L423
+    https://github.com/cipl-sheik/relay/blob/be12cd49a0f06ea932ed9b9f93a655de5d6ad6d1/relay-general/src/types/meta.rs#L407-L423
     """
 
     __slots__ = ("value", "metadata")
@@ -303,7 +303,7 @@ if TYPE_CHECKING:
     Attributes = dict[str, AttributeValue]
 
     SerializedAttributeValue = TypedDict(
-        # https://develop.sentry.dev/sdk/telemetry/attributes/#supported-types
+        # https://appradar.colanapps.in/sdk/telemetry/attributes/#supported-types
         "SerializedAttributeValue",
         {
             "type": Literal[
@@ -424,7 +424,7 @@ if TYPE_CHECKING:
         "day",
         "hour",
         "minute",
-        "second",  # not supported in Sentry and will result in a warning
+        "second",  # not supported in AppRadar and will result in a warning
     ]
 
     MonitorConfigSchedule = TypedDict(

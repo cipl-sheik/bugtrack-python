@@ -1,4 +1,4 @@
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
 from bugtracking.traces import Span, SpanStatus
@@ -63,12 +63,12 @@ def _before_cursor_execute(
         span_origin=SqlalchemyIntegration.origin,
         attributes=db_attributes,
     )
-    context._sentry_sql_span_manager = ctx_mgr
+    context._bugtrack_sql_span_manager = ctx_mgr
 
     span = ctx_mgr.__enter__()
 
     if span is not None:
-        context._sentry_sql_span = span
+        context._bugtrack_sql_span = span
 
 
 @ensure_integration_enabled(SqlalchemyIntegration)
@@ -81,17 +81,17 @@ def _after_cursor_execute(
     *args: "Any",
 ) -> None:
     ctx_mgr: "Optional[ContextManager[Any]]" = getattr(
-        context, "_sentry_sql_span_manager", None
+        context, "_bugtrack_sql_span_manager", None
     )
 
     # Record query source immediately before span is finished: accurate end timestamp and before the span is flushed.
-    span: "Optional[Span]" = getattr(context, "_sentry_sql_span", None)
+    span: "Optional[Span]" = getattr(context, "_bugtrack_sql_span", None)
     if span is not None:
         with capture_internal_exceptions():
             add_query_source(span)
 
     if ctx_mgr is not None:
-        context._sentry_sql_span_manager = None
+        context._bugtrack_sql_span_manager = None
         ctx_mgr.__exit__(None, None, None)
 
 
@@ -100,7 +100,7 @@ def _handle_error(context: "Any", *args: "Any") -> None:
     if execution_context is None:
         return
 
-    span: "Optional[Span]" = getattr(execution_context, "_sentry_sql_span", None)
+    span: "Optional[Span]" = getattr(execution_context, "_bugtrack_sql_span", None)
 
     if span is not None:
         span.status = SpanStatus.ERROR
@@ -109,11 +109,11 @@ def _handle_error(context: "Any", *args: "Any") -> None:
     # from SQLAlchemy codebase it does seem like any error coming into this
     # handler is going to be fatal.
     ctx_mgr: "Optional[ContextManager[Any]]" = getattr(
-        execution_context, "_sentry_sql_span_manager", None
+        execution_context, "_bugtrack_sql_span_manager", None
     )
 
     if ctx_mgr is not None:
-        execution_context._sentry_sql_span_manager = None
+        execution_context._bugtrack_sql_span_manager = None
         ctx_mgr.__exit__(None, None, None)
 
 

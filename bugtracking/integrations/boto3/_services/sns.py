@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -76,7 +76,7 @@ class _SNSExtension(_ServiceExtension):
         if ctx.operation_name in _PUBLISH_OPERATIONS:
             attributes.update(
                 {
-                    ATTRIBUTE.SENTRY_KIND: "producer",
+                    ATTRIBUTE.BUGTRACK_KIND: "producer",
                     ATTRIBUTE.MESSAGING_SYSTEM: "aws.sns",
                     ATTRIBUTE.MESSAGING_OPERATION_TYPE: "send",
                     ATTRIBUTE.MESSAGING_OPERATION_NAME: "publish",

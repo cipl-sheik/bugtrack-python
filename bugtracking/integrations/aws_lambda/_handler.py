@@ -6,7 +6,7 @@ from os import environ
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -25,8 +25,8 @@ from bugtracking.integrations.aws_lambda.consts import (
     ORIGIN,
 )
 from bugtracking.scope import Scope
-from bugtracking.traces import SENTRY_TRACE_HEADER_NAME, SegmentNameSource
-from bugtracking.tracing_utils import extract_sentrytrace_data
+from bugtracking.traces import BUGTRACK_TRACE_HEADER_NAME, SegmentNameSource
+from bugtracking.tracing_utils import extract_bugtracktrace_data
 from bugtracking.utils import (
     TimeoutThread,
     capture_internal_exceptions,
@@ -60,23 +60,23 @@ def _get_producer_links(aws_event: "Any", trace_id: str) -> "list[SpanLink]":
     for record in records:
         if "Sns" in record:
             # https://docs.aws.amazon.com/lambda/latest/dg/with-sns.html
-            sentry_trace = (
+            bugtrack_trace = (
                 record["Sns"]
                 .get("MessageAttributes", {})
-                .get(SENTRY_TRACE_HEADER_NAME, {})
+                .get(BUGTRACK_TRACE_HEADER_NAME, {})
                 .get("Value")
             )
         else:
             # https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html
-            sentry_trace = (
+            bugtrack_trace = (
                 record.get("messageAttributes", {})
-                .get(SENTRY_TRACE_HEADER_NAME, {})
+                .get(BUGTRACK_TRACE_HEADER_NAME, {})
                 .get("stringValue")
             )
             # SNS wraps the message and its attributes in a JSON envelope when raw message delivery is off.
             # https://docs.aws.amazon.com/sns/latest/dg/sns-large-payload-raw-message-delivery.html
             body = record.get("body", "")
-            if sentry_trace is None and f'"{SENTRY_TRACE_HEADER_NAME}"' in body:
+            if bugtrack_trace is None and f'"{BUGTRACK_TRACE_HEADER_NAME}"' in body:
                 try:
                     envelope = json.loads(body)
                 except ValueError:
@@ -85,13 +85,13 @@ def _get_producer_links(aws_event: "Any", trace_id: str) -> "list[SpanLink]":
                     isinstance(envelope, dict)
                     and envelope.get("Type") == "Notification"
                 ):
-                    sentry_trace = (
+                    bugtrack_trace = (
                         envelope.get("MessageAttributes", {})
-                        .get(SENTRY_TRACE_HEADER_NAME, {})
+                        .get(BUGTRACK_TRACE_HEADER_NAME, {})
                         .get("Value")
                     )
 
-        data = extract_sentrytrace_data(sentry_trace)
+        data = extract_bugtracktrace_data(bugtrack_trace)
         if data is None or not data["trace_id"] or not data["parent_span_id"]:
             continue
         # the invocation continues this trace, so a link would point into its own trace.
@@ -101,7 +101,7 @@ def _get_producer_links(aws_event: "Any", trace_id: str) -> "list[SpanLink]":
         link: "SpanLink" = {
             "trace_id": str(data["trace_id"]),
             "span_id": str(data["parent_span_id"]),
-            "attributes": {ATTRIBUTE.SENTRY_LINK_TYPE: "message_origin"},
+            "attributes": {ATTRIBUTE.BUGTRACK_LINK_TYPE: "message_origin"},
         }
         if data["parent_sampled"] is not None:
             link["sampled"] = bool(data["parent_sampled"])
@@ -118,7 +118,7 @@ def _wrap_handler(handler: "F") -> "F":
     from bugtracking.integrations.aws_lambda import AwsLambdaIntegration  # noqa: PLC0415
 
     @functools.wraps(handler)
-    def sentry_handler(
+    def bugtrack_handler(
         aws_event: "Any", aws_context: "Any", *args: "Any", **kwargs: "Any"
     ) -> "Any":
         # Per https://docs.aws.amazon.com/lambda/latest/dg/python-handler.html,
@@ -227,10 +227,10 @@ def _wrap_handler(handler: "F") -> "F":
             function_name = aws_context.function_name
 
             attributes: "Attributes" = {
-                ATTRIBUTE.SENTRY_OP: OP.FUNCTION_AWS,
-                ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
-                ATTRIBUTE.SENTRY_KIND: "server",
-                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.COMPONENT,
+                ATTRIBUTE.BUGTRACK_OP: OP.FUNCTION_AWS,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
+                ATTRIBUTE.BUGTRACK_KIND: "server",
+                ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.COMPONENT,
                 ATTRIBUTE.CLOUD_PROVIDER: CLOUD_PROVIDER,
                 ATTRIBUTE.CLOUD_PLATFORM: CLOUD_PLATFORM,
                 **header_attributes,
@@ -267,7 +267,7 @@ def _wrap_handler(handler: "F") -> "F":
             # https://docs.aws.amazon.com/lambda/latest/dg/python-context.html
             client_context = getattr(aws_context, "client_context", None)
             custom = getattr(client_context, "custom", None)
-            if custom and SENTRY_TRACE_HEADER_NAME in custom:
+            if custom and BUGTRACK_TRACE_HEADER_NAME in custom:
                 bugtracking.continue_trace(custom)
             else:
                 bugtracking.continue_trace(headers)
@@ -315,9 +315,9 @@ def _wrap_handler(handler: "F") -> "F":
                             process_span = bugtracking.start_span(
                                 name=f"process {destination}",
                                 attributes={
-                                    ATTRIBUTE.SENTRY_OP: OP.QUEUE_PROCESS,
-                                    ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
-                                    ATTRIBUTE.SENTRY_KIND: "consumer",
+                                    ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PROCESS,
+                                    ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
+                                    ATTRIBUTE.BUGTRACK_KIND: "consumer",
                                     ATTRIBUTE.MESSAGING_SYSTEM: MESSAGING_SYSTEMS[
                                         event_source
                                     ],
@@ -336,14 +336,14 @@ def _wrap_handler(handler: "F") -> "F":
                         return handler(aws_event, aws_context, *args, **kwargs)
                 except Exception:
                     exc_info = sys.exc_info()
-                    sentry_event, hint = event_from_exception(
+                    bugtrack_event, hint = event_from_exception(
                         exc_info,
                         mechanism={"type": IDENTIFIER, "handled": False},
                     )
-                    bugtracking.capture_event(sentry_event, hint=hint)
+                    bugtracking.capture_event(bugtrack_event, hint=hint)
                     reraise(*exc_info)
                 finally:
                     if timeout_thread:
                         timeout_thread.stop()
 
-    return sentry_handler  # type: ignore
+    return bugtrack_handler  # type: ignore

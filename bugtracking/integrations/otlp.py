@@ -4,9 +4,9 @@ from bugtracking.integrations import DidNotEnable, Integration
 from bugtracking.scope import register_external_propagation_context
 from bugtracking.traces import (
     BAGGAGE_HEADER_NAME,
-    SENTRY_TRACE_HEADER_NAME,
+    BUGTRACK_TRACE_HEADER_NAME,
 )
-from bugtracking.tracing_utils import Baggage, extract_sentrytrace_data
+from bugtracking.tracing_utils import Baggage, extract_bugtracktrace_data
 from bugtracking.utils import (
     Dsn,
     capture_internal_exceptions,
@@ -57,8 +57,8 @@ if TYPE_CHECKING:
     from typing import Any, Dict, Optional, Set, Tuple
 
 
-SENTRY_BAGGAGE_KEY = create_key("sentry-baggage")
-SENTRY_TRACE_KEY = create_key("sentry-trace")
+BUGTRACK_BAGGAGE_KEY = create_key("bugtrack-baggage")
+BUGTRACK_TRACE_KEY = create_key("bugtrack-trace")
 
 
 def otel_propagation_context() -> "Optional[Tuple[str, str]]":
@@ -89,9 +89,9 @@ def setup_otlp_traces_exporter(
         endpoint = collector_url
         logger.debug(f"[OTLP] Sending traces to collector at {endpoint}")
     elif dsn:
-        auth = Dsn(dsn).to_auth(f"sentry.python/{VERSION}")
+        auth = Dsn(dsn).to_auth(f"ciplnew.bugtracking.python/{VERSION}")
         endpoint = auth.get_api_url(EndpointType.OTLP_TRACES)
-        headers = {"X-Sentry-Auth": auth.to_header()}
+        headers = {"X-BugTrack-Key": auth.to_header()}
         logger.debug(f"[OTLP] Sending traces to {endpoint}")
 
     otlp_exporter = OTLPSpanExporter(endpoint=endpoint, headers=headers)
@@ -99,20 +99,20 @@ def setup_otlp_traces_exporter(
     tracer_provider.add_span_processor(span_processor)
 
 
-_sentry_patched_exception = False
+_bugtrack_patched_exception = False
 
 
 def setup_capture_exceptions() -> None:
     """
-    Intercept otel's Span.record_exception to automatically capture those exceptions in Sentry.
+    Intercept otel's Span.record_exception to automatically capture those exceptions in AppRadar.
     """
-    global _sentry_patched_exception
+    global _bugtrack_patched_exception
     _original_record_exception = Span.record_exception
 
-    if _sentry_patched_exception:
+    if _bugtrack_patched_exception:
         return
 
-    def _sentry_patched_record_exception(
+    def _bugtrack_patched_record_exception(
         self: "Span", exception: "BaseException", *args: "Any", **kwargs: "Any"
     ) -> None:
         otlp_integration = get_client().get_integration(OTLPIntegration)
@@ -126,11 +126,11 @@ def setup_capture_exceptions() -> None:
 
         _original_record_exception(self, exception, *args, **kwargs)
 
-    Span.record_exception = _sentry_patched_record_exception  # type: ignore[method-assign]
-    _sentry_patched_exception = True
+    Span.record_exception = _bugtrack_patched_record_exception  # type: ignore[method-assign]
+    _bugtrack_patched_exception = True
 
 
-class SentryOTLPPropagator(TextMapPropagator):
+class OTLPPropagator(TextMapPropagator):
     """
     !!! Note regarding baggage:
     We cannot meaningfully populate a new baggage as a head SDK
@@ -149,22 +149,22 @@ class SentryOTLPPropagator(TextMapPropagator):
         if context is None:
             context = get_current()
 
-        sentry_trace = getter.get(carrier, SENTRY_TRACE_HEADER_NAME)
-        if not sentry_trace:
+        bugtrack_trace = getter.get(carrier, BUGTRACK_TRACE_HEADER_NAME)
+        if not bugtrack_trace:
             return context
 
-        sentrytrace = extract_sentrytrace_data(sentry_trace[0])
-        if not sentrytrace:
+        bugtracktrace = extract_bugtracktrace_data(bugtrack_trace[0])
+        if not bugtracktrace:
             return context
 
-        context = set_value(SENTRY_TRACE_KEY, sentrytrace, context)
+        context = set_value(BUGTRACK_TRACE_KEY, bugtracktrace, context)
 
-        trace_id, span_id = sentrytrace["trace_id"], sentrytrace["parent_span_id"]
+        trace_id, span_id = bugtracktrace["trace_id"], bugtracktrace["parent_span_id"]
 
         span_context = SpanContext(
             trace_id=int(trace_id, 16),  # type: ignore
             span_id=int(span_id, 16),  # type: ignore
-            # we simulate a sampled trace on the otel side and leave the sampling to sentry
+            # we simulate a sampled trace on the otel side and leave the sampling to bugtrack
             trace_flags=TraceFlags(TraceFlags.SAMPLED),
             is_remote=True,
         )
@@ -174,13 +174,13 @@ class SentryOTLPPropagator(TextMapPropagator):
         if baggage_header:
             baggage = Baggage.from_incoming_header(baggage_header[0])
         else:
-            # If there's an incoming sentry-trace but no incoming baggage header,
+            # If there's an incoming bugtrack-trace but no incoming baggage header,
             # for instance in traces coming from older SDKs,
             # baggage will be empty and frozen and won't be populated as head SDK.
-            baggage = Baggage(sentry_items={})
+            baggage = Baggage(bugtrack_items={})
 
         baggage.freeze()
-        context = set_value(SENTRY_BAGGAGE_KEY, baggage, context)
+        context = set_value(BUGTRACK_BAGGAGE_KEY, baggage, context)
 
         span = NonRecordingSpan(span_context)
         modified_context = trace.set_span_in_context(span, context)
@@ -205,10 +205,10 @@ class SentryOTLPPropagator(TextMapPropagator):
         if not current_span_context.is_valid:
             return
 
-        sentry_trace = _to_traceparent(current_span_context)
-        setter.set(carrier, SENTRY_TRACE_HEADER_NAME, sentry_trace)
+        bugtrack_trace = _to_traceparent(current_span_context)
+        setter.set(carrier, BUGTRACK_TRACE_HEADER_NAME, bugtrack_trace)
 
-        baggage = get_value(SENTRY_BAGGAGE_KEY, context)
+        baggage = get_value(BUGTRACK_BAGGAGE_KEY, context)
         if baggage is not None and isinstance(baggage, Baggage):
             baggage_data = baggage.serialize()
             if baggage_data:
@@ -216,12 +216,12 @@ class SentryOTLPPropagator(TextMapPropagator):
 
     @property
     def fields(self) -> "Set[str]":
-        return {SENTRY_TRACE_HEADER_NAME, BAGGAGE_HEADER_NAME}
+        return {BUGTRACK_TRACE_HEADER_NAME, BAGGAGE_HEADER_NAME}
 
 
 def _to_traceparent(span_context: "SpanContext") -> str:
     """
-    Helper method to generate the sentry-trace header.
+    Helper method to generate the bugtrack-trace header.
     """
     span_id = format_span_id(span_context.span_id)
     trace_id = format_trace_id(span_context.trace_id)
@@ -237,11 +237,11 @@ class OTLPIntegration(Integration):
     :param setup_otlp_traces_exporter: Automatically configure an Exporter to send OTLP traces from the DSN, defaults to True.
         Set to False to setup the TracerProvider manually.
     :param collector_url: URL of your own OpenTelemetry collector, defaults to None.
-        When set, the exporter will send traces to this URL instead of the Sentry OTLP endpoint derived from the DSN.
-    :param setup_propagator: Replace the global OpenTelemetry propagator with the Sentry Propagator, defaults to False.
+        When set, the exporter will send traces to this URL instead of the AppRadar OTLP endpoint derived from the DSN.
+    :param setup_propagator: Replace the global OpenTelemetry propagator with the AppRadar Propagator, defaults to False.
         By default, the propagators configured in OpenTelemetry are used for Distributed Tracing.
-    :param capture_exceptions: Intercept and capture exceptions on the OpenTelemetry Span in Sentry as well, defaults to False.
-        Set to True to turn on capturing but be aware that since Sentry captures most exceptions, duplicate exceptions might be dropped by DedupeIntegration in many cases.
+    :param capture_exceptions: Intercept and capture exceptions on the OpenTelemetry Span in AppRadar as well, defaults to False.
+        Set to True to turn on capturing but be aware that since AppRadar captures most exceptions, duplicate exceptions might be dropped by DedupeIntegration in many cases.
     """
 
     identifier = "otlp"
@@ -274,6 +274,6 @@ class OTLPIntegration(Integration):
         if self.setup_propagator:
             logger.debug("[OTLP] Setting up propagator for distributed tracing")
             # TODO-neel better propagator support, chain with existing ones if possible instead of replacing
-            set_global_textmap(SentryOTLPPropagator())
+            set_global_textmap(OTLPPropagator())
 
         setup_capture_exceptions()

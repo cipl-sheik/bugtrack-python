@@ -1,7 +1,7 @@
 import functools
 from typing import TYPE_CHECKING, TypeVar
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP, SPANDATA
@@ -88,8 +88,8 @@ def _wrap_start(f: "Callable[P, T]") -> "Callable[P, T]":
                 name=query,
                 attributes={
                     **db_attributes,
-                    ATTRIBUTE.SENTRY_OP: OP.DB,
-                    ATTRIBUTE.SENTRY_ORIGIN: ClickhouseDriverIntegration.origin,
+                    ATTRIBUTE.BUGTRACK_OP: OP.DB,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: ClickhouseDriverIntegration.origin,
                     ATTRIBUTE.DB_QUERY_TEXT: str(query),
                 },
             )
@@ -104,7 +104,7 @@ def _wrap_start(f: "Callable[P, T]") -> "Callable[P, T]":
             SPANDATA.DB_USER: connection.user,
         }
 
-        connection._sentry_span = span
+        connection._bugtrack_span = span
 
         # run the original code
         ret = f(*args, **kwargs)
@@ -135,7 +135,7 @@ def _wrap_end(f: "Callable[P, T]") -> "Callable[P, T]":
                 data=breadcrumb_data,
             )
 
-        span = getattr(instance.connection, "_sentry_span", None)
+        span = getattr(instance.connection, "_bugtrack_span", None)
 
         if span is None:
             return res

@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -60,9 +60,9 @@ class ServerInterceptor(grpc.aio.ServerInterceptor):  # type: ignore
                     with bugtracking.start_span(
                         name=name,
                         attributes={
-                            ATTRIBUTE.SENTRY_OP: OP.GRPC_SERVER,
-                            ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.CUSTOM.value,
-                            ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+                            ATTRIBUTE.BUGTRACK_OP: OP.GRPC_SERVER,
+                            ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.CUSTOM.value,
+                            ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
                         },
                         parent_span=None,
                     ):

@@ -4,13 +4,13 @@ import sys
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.data_collection import _apply_data_collection_filtering_to_query_string
 from bugtracking.integrations import DidNotEnable, Integration
 from bugtracking.integrations._wsgi_common import _filter_headers
-from bugtracking.integrations.asgi import SentryAsgiMiddleware
+from bugtracking.integrations.asgi import AsgiMiddleware
 from bugtracking.traces import SegmentNameSource, Span, get_current_span
 from bugtracking.utils import (
     capture_internal_exceptions,
@@ -69,20 +69,20 @@ class QuartIntegration(Integration):
 def patch_asgi_app() -> None:
     old_app = Quart.__call__
 
-    async def sentry_patched_asgi_app(
+    async def bugtrack_patched_asgi_app(
         self: "Any", scope: "Any", receive: "Any", send: "Any"
     ) -> "Any":
         if bugtracking.get_client().get_integration(QuartIntegration) is None:
             return await old_app(self, scope, receive, send)
 
-        middleware = SentryAsgiMiddleware(
+        middleware = AsgiMiddleware(
             lambda *a, **kw: old_app(self, *a, **kw),
             span_origin=QuartIntegration.origin,
             asgi_version=3,
         )
         return await middleware(scope, receive, send)
 
-    Quart.__call__ = sentry_patched_asgi_app
+    Quart.__call__ = bugtrack_patched_asgi_app
 
 
 def patch_scaffold_route() -> None:
@@ -94,7 +94,7 @@ def patch_scaffold_route() -> None:
 
     old_route = Scaffold.route
 
-    def _sentry_route(*args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_route(*args: "Any", **kwargs: "Any") -> "Any":
         old_decorator = old_route(*args, **kwargs)
 
         def decorator(old_func: "Any") -> "Any":
@@ -102,7 +102,7 @@ def patch_scaffold_route() -> None:
 
                 @wraps(old_func)
                 @ensure_integration_enabled(QuartIntegration, old_func)
-                def _sentry_func(*args: "Any", **kwargs: "Any") -> "Any":
+                def _bugtrack_func(*args: "Any", **kwargs: "Any") -> "Any":
                     span = get_current_span()
 
                     if span is not None and hasattr(span, "_segment"):
@@ -110,13 +110,13 @@ def patch_scaffold_route() -> None:
 
                     return old_func(*args, **kwargs)
 
-                return old_decorator(_sentry_func)
+                return old_decorator(_bugtrack_func)
 
             return old_decorator(old_func)
 
         return decorator
 
-    Scaffold.route = _sentry_route
+    Scaffold.route = _bugtrack_route
 
 
 async def _request_websocket_started(app: "Quart", **kwargs: "Any") -> None:

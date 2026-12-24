@@ -20,7 +20,7 @@ class MetricsBatcher(Batcher["Metric"]):
 
     TYPE = "trace_metric"
     CLIENT_REPORT_TYPE = "trace_metric"
-    CONTENT_TYPE = "application/vnd.sentry.items.trace-metric+json"
+    CONTENT_TYPE = "application/vnd.bugtrack.items.trace-metric+json"
 
     def __init__(
         self,

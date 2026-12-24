@@ -12,11 +12,11 @@ import inspect
 from typing import TYPE_CHECKING
 
 from django.core.handlers.wsgi import WSGIRequest
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
-from bugtracking.integrations.asgi import SentryAsgiMiddleware
+from bugtracking.integrations.asgi import AsgiMiddleware
 from bugtracking.traces import Span
 from bugtracking.utils import (
     capture_internal_exceptions,
@@ -84,14 +84,14 @@ def patch_django_asgi_handler_impl(cls: "Any") -> None:
 
     old_app = cls.__call__
 
-    async def sentry_patched_asgi_handler(
+    async def bugtrack_patched_asgi_handler(
         self: "Any", scope: "Any", receive: "Any", send: "Any"
     ) -> "Any":
         integration = bugtracking.get_client().get_integration(DjangoIntegration)
         if integration is None:
             return await old_app(self, scope, receive, send)
 
-        middleware = SentryAsgiMiddleware(
+        middleware = AsgiMiddleware(
             old_app.__get__(self, cls),
             span_origin=DjangoIntegration.origin,
             http_methods_to_capture=integration.http_methods_to_capture,
@@ -99,14 +99,14 @@ def patch_django_asgi_handler_impl(cls: "Any") -> None:
 
         return await middleware(scope, receive, send)
 
-    cls.__call__ = sentry_patched_asgi_handler
+    cls.__call__ = bugtrack_patched_asgi_handler
 
     modern_django_asgi_support = hasattr(cls, "create_request")
     if modern_django_asgi_support:
         old_create_request = cls.create_request
 
         @ensure_integration_enabled(DjangoIntegration, old_create_request)
-        def sentry_patched_create_request(
+        def bugtrack_patched_create_request(
             self: "Any", *args: "Any", **kwargs: "Any"
         ) -> "Any":
             request, error_response = old_create_request(self, *args, **kwargs)
@@ -115,19 +115,19 @@ def patch_django_asgi_handler_impl(cls: "Any") -> None:
 
             return request, error_response
 
-        cls.create_request = sentry_patched_create_request
+        cls.create_request = bugtrack_patched_create_request
 
 
 def patch_get_response_async(cls: "Any", _before_get_response: "Any") -> None:
     old_get_response_async = cls.get_response_async
 
-    async def sentry_patched_get_response_async(
+    async def bugtrack_patched_get_response_async(
         self: "Any", request: "Any"
     ) -> "Union[HttpResponse, BaseException]":
         _before_get_response(request)
         return await old_get_response_async(self, request)
 
-    cls.get_response_async = sentry_patched_get_response_async
+    cls.get_response_async = bugtrack_patched_get_response_async
 
 
 def patch_channels_asgi_handler_impl(cls: "Any") -> None:
@@ -138,14 +138,14 @@ def patch_channels_asgi_handler_impl(cls: "Any") -> None:
     if channels.__version__ < "3.0.0":
         old_app = cls.__call__
 
-        async def sentry_patched_asgi_handler(
+        async def bugtrack_patched_asgi_handler(
             self: "Any", receive: "Any", send: "Any"
         ) -> "Any":
             integration = bugtracking.get_client().get_integration(DjangoIntegration)
             if integration is None:
                 return await old_app(self, receive, send)
 
-            middleware = SentryAsgiMiddleware(
+            middleware = AsgiMiddleware(
                 lambda _scope: old_app.__get__(self, cls),
                 span_origin=DjangoIntegration.origin,
                 http_methods_to_capture=integration.http_methods_to_capture,
@@ -153,7 +153,7 @@ def patch_channels_asgi_handler_impl(cls: "Any") -> None:
 
             return await middleware(self.scope)(receive, send)  # type: ignore
 
-        cls.__call__ = sentry_patched_asgi_handler
+        cls.__call__ = bugtrack_patched_asgi_handler
 
     else:
         # The ASGI handler in Channels >= 3 has the same signature as
@@ -165,7 +165,7 @@ def wrap_async_view(callback: "Any") -> "Any":
     from bugtracking.integrations.django import DjangoIntegration  # noqa: PLC0415
 
     @functools.wraps(callback)
-    async def sentry_wrapped_callback(
+    async def bugtrack_wrapped_callback(
         request: "Any", *args: "Any", **kwargs: "Any"
     ) -> "Any":
         client = bugtracking.get_client()
@@ -184,13 +184,13 @@ def wrap_async_view(callback: "Any") -> "Any":
         with bugtracking.start_span(
             name=request.resolver_match.view_name,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.VIEW_RENDER,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.VIEW_RENDER,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
             },
         ):
             return await callback(request, *args, **kwargs)
 
-    return sentry_wrapped_callback
+    return bugtrack_wrapped_callback
 
 
 def _asgi_middleware_mixin_factory(
@@ -201,7 +201,7 @@ def _asgi_middleware_mixin_factory(
     in async mode.
     """
 
-    class SentryASGIMixin:
+    class ASGIMixin:
         if TYPE_CHECKING:
             _inner = None
 
@@ -242,4 +242,4 @@ def _asgi_middleware_mixin_factory(
             with middleware_span:
                 return await f(*args, **kwargs)  # type: ignore
 
-    return SentryASGIMixin
+    return ASGIMixin

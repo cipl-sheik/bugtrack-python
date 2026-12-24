@@ -5,7 +5,7 @@ import threading
 import weakref
 from types import MethodType
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP, SPANNAME
@@ -20,7 +20,7 @@ from bugtracking.integrations._wsgi_common import (
     RequestExtractor,
 )
 from bugtracking.integrations.logging import ignore_logger_for_events
-from bugtracking.integrations.wsgi import SentryWsgiMiddleware
+from bugtracking.integrations.wsgi import WsgiMiddleware
 from bugtracking.scope import add_global_event_processor
 from bugtracking.serializer import add_global_repr_processor, add_repr_sequence_type
 from bugtracking.traces import SegmentNameSource
@@ -93,7 +93,7 @@ class DjangoIntegration(Integration):
     :param signals_spans: Whether to create spans for signals. Defaults to `True`.
     :param signals_denylist: A list of signals to ignore when creating spans.
     :param cache_spans: Whether to create spans for cache operations. Defaults to `True`.
-    :param failed_request_status_codes: Which HTTP error responses to report to Sentry.
+    :param failed_request_status_codes: Which HTTP error responses to report to AppRadar.
         Django answers some exceptions itself instead of failing: `raise Http404` gets
         the user a 404 page, `PermissionDenied` a 403. Those are reported only if their
         status code is in this set, which defaults to the 5xx range. Exceptions Django
@@ -148,7 +148,7 @@ class DjangoIntegration(Integration):
         old_app = WSGIHandler.__call__
 
         @ensure_integration_enabled(DjangoIntegration, old_app)
-        def sentry_patched_wsgi_handler(
+        def bugtrack_patched_wsgi_handler(
             self: "Any", environ: "Dict[str, str]", start_response: "Callable[..., Any]"
         ) -> "_ScopedResponse":
             bound_old_app = old_app.__get__(self, WSGIHandler)
@@ -159,7 +159,7 @@ class DjangoIntegration(Integration):
 
             integration = bugtracking.get_client().get_integration(DjangoIntegration)
 
-            middleware = SentryWsgiMiddleware(
+            middleware = WsgiMiddleware(
                 bound_old_app,
                 use_x_forwarded_for,
                 span_origin=DjangoIntegration.origin,
@@ -171,7 +171,7 @@ class DjangoIntegration(Integration):
             )
             return middleware(environ, start_response)
 
-        WSGIHandler.__call__ = sentry_patched_wsgi_handler
+        WSGIHandler.__call__ = bugtrack_patched_wsgi_handler
 
         _patch_get_response()
 
@@ -323,17 +323,17 @@ def _patch_drf() -> None:
             else:
                 old_drf_initial = APIView.initial
 
-                def sentry_patched_drf_initial(
+                def bugtrack_patched_drf_initial(
                     self: "APIView", request: "Any", *args: "Any", **kwargs: "Any"
                 ) -> "Any":
                     with capture_internal_exceptions():
-                        request._request._sentry_drf_request_backref = weakref.ref(
+                        request._request._bugtrack_drf_request_backref = weakref.ref(
                             request
                         )
                         pass
                     return old_drf_initial(self, request, *args, **kwargs)
 
-                APIView.initial = sentry_patched_drf_initial
+                APIView.initial = bugtrack_patched_drf_initial
 
         with capture_internal_exceptions():
             try:
@@ -343,7 +343,7 @@ def _patch_drf() -> None:
             else:
                 old_drf_authenticate = Request._authenticate
 
-                def sentry_patched_drf_authenticate(self: "Request") -> "Any":
+                def bugtrack_patched_drf_authenticate(self: "Request") -> "Any":
                     client = bugtracking.get_client()
                     integration = client.get_integration(DjangoIntegration)
                     # Nothing to time if there are no authenticators configured
@@ -358,13 +358,13 @@ def _patch_drf() -> None:
                     with bugtracking.start_span(
                         name="authenticate",
                         attributes={
-                            ATTRIBUTE.SENTRY_OP: OP.VIEW,
-                            ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                            ATTRIBUTE.BUGTRACK_OP: OP.VIEW,
+                            ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
                         },
                     ):
                         return old_drf_authenticate(self)
 
-                Request._authenticate = sentry_patched_drf_authenticate
+                Request._authenticate = bugtrack_patched_drf_authenticate
 
 
 def _patch_channels() -> None:
@@ -540,7 +540,7 @@ def _patch_get_response() -> None:
 
     old_get_response = BaseHandler.get_response
 
-    def sentry_patched_get_response(
+    def bugtrack_patched_get_response(
         self: "Any", request: "WSGIRequest"
     ) -> "Union[HttpResponse, BaseException]":
         _before_get_response(request)
@@ -548,7 +548,7 @@ def _patch_get_response() -> None:
         _after_get_response(request)
         return rv
 
-    BaseHandler.get_response = sentry_patched_get_response
+    BaseHandler.get_response = bugtrack_patched_get_response
 
     if hasattr(BaseHandler, "get_response_async"):
         from bugtracking.integrations.django.asgi import patch_get_response_async  # noqa: PLC0415
@@ -594,7 +594,7 @@ def _got_request_exception(request: "WSGIRequest" = None, **kwargs: "Any") -> No
     # Record that this exception is reported, so `_patch_response_for_exception`
     # doesn't report it a second time.
     with capture_internal_exceptions():
-        request._sentry_exception_reported = True
+        request._bugtrack_exception_reported = True
 
     _capture_exception(sys.exc_info(), request, handled=False)
 
@@ -644,7 +644,7 @@ def _patch_response_for_exception() -> None:
         return
 
     @functools.wraps(old_response_for_exception)
-    def sentry_patched_response_for_exception(
+    def bugtrack_patched_response_for_exception(
         request: "WSGIRequest", exc: Exception
     ) -> "HttpResponse":
         integration = bugtracking.get_client().get_integration(DjangoIntegration)
@@ -656,26 +656,26 @@ def _patch_response_for_exception() -> None:
         # raises while handing the response back out. Without the reset, the
         # first exception would keep the second one from being reported.
         with capture_internal_exceptions():
-            request._sentry_exception_reported = False
+            request._bugtrack_exception_reported = False
 
         response = old_response_for_exception(request, exc)
 
         # The flag is set when Django gives up on the exception and fires
         # `got_request_exception`, which means we reported it already.
-        if not getattr(request, "_sentry_exception_reported", False):
+        if not getattr(request, "_bugtrack_exception_reported", False):
             status_code = getattr(response, "status_code", None)
             if status_code in integration.failed_request_status_codes:
                 _capture_exception(exc, request, handled=True)
 
         return response
 
-    exception_handler.response_for_exception = sentry_patched_response_for_exception
+    exception_handler.response_for_exception = bugtrack_patched_response_for_exception
 
 
 class DjangoRequestExtractor(RequestExtractor):
     def __init__(self, request: "Union[WSGIRequest, ASGIRequest]") -> None:
         try:
-            drf_request = request._sentry_drf_request_backref()
+            drf_request = request._bugtrack_drf_request_backref()
             if drf_request is not None:
                 request = drf_request
         except AttributeError:
@@ -838,8 +838,8 @@ def install_sql_hook() -> None:
             name="connect",
             attributes={
                 **db_attributes,
-                ATTRIBUTE.SENTRY_OP: OP.DB,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin_db,
+                ATTRIBUTE.BUGTRACK_OP: OP.DB,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin_db,
             },
         ):
             return real_connect(self)
@@ -861,8 +861,8 @@ def install_sql_hook() -> None:
             name=SPANNAME.DB_COMMIT,
             attributes={
                 **db_attributes,
-                ATTRIBUTE.SENTRY_OP: OP.DB,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin_db,
+                ATTRIBUTE.BUGTRACK_OP: OP.DB,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin_db,
             },
         ):
             return real_commit(self)
@@ -884,8 +884,8 @@ def install_sql_hook() -> None:
             name=SPANNAME.DB_ROLLBACK,
             attributes={
                 **db_attributes,
-                ATTRIBUTE.SENTRY_OP: OP.DB,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin_db,
+                ATTRIBUTE.BUGTRACK_OP: OP.DB,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin_db,
             },
         ):
             return real_rollback(self)

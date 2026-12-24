@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from bugtracking._queue import FullError, Queue
 from bugtracking.consts import DEFAULT_QUEUE_SIZE
-from bugtracking.utils import logger, mark_sentry_task_internal
+from bugtracking.utils import logger, mark_bugtrack_task_internal
 
 if TYPE_CHECKING:
     from typing import Any, Callable, Optional
@@ -87,7 +87,7 @@ class BackgroundWorker(Worker):
         with self._lock:
             if not self.is_alive:
                 self._thread = threading.Thread(
-                    target=self._target, name="sentry-sdk.BackgroundWorker"
+                    target=self._target, name="bugtracking.BackgroundWorker"
                 )
                 self._thread.daemon = True
                 try:
@@ -199,7 +199,7 @@ class AsyncWorker(Worker):
                 self._loop = asyncio.get_running_loop()
                 # Always create a fresh queue on start to avoid stale items
                 self._queue = asyncio.Queue(maxsize=self._queue_size)
-                with mark_sentry_task_internal():
+                with mark_bugtrack_task_internal():
                     self._task = self._loop.create_task(self._target())
                 self._task_for_pid = os.getpid()
             except RuntimeError:
@@ -246,7 +246,7 @@ class AsyncWorker(Worker):
         self, timeout: float, callback: "Optional[Any]" = None
     ) -> "Optional[asyncio.Task[None]]":
         if self.is_alive and timeout > 0.0 and self._loop and self._loop.is_running():
-            with mark_sentry_task_internal():
+            with mark_bugtrack_task_internal():
                 return self._loop.create_task(self._wait_flush(timeout, callback))
         return None
 
@@ -270,7 +270,7 @@ class AsyncWorker(Worker):
                     self._queue.task_done()
                     break
                 # Firing tasks instead of awaiting them allows for concurrent requests
-                with mark_sentry_task_internal():
+                with mark_bugtrack_task_internal():
                     task = asyncio.create_task(self._process_callback(callback))
                 # Create a strong reference to the task so it can be cancelled on kill
                 # and does not get garbage collected while running

@@ -1,7 +1,7 @@
 import enum
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
@@ -43,7 +43,7 @@ DEFAULT_LEVEL = LoggingLevels.INFO.value
 DEFAULT_EVENT_LEVEL = LoggingLevels.ERROR.value
 
 
-SENTRY_LEVEL_FROM_LOGURU_LEVEL = {
+BUGTRACK_LEVEL_FROM_LOGURU_LEVEL = {
     "TRACE": "DEBUG",
     "DEBUG": "DEBUG",
     "INFO": "INFO",
@@ -117,7 +117,7 @@ class LoguruIntegration(Integration):
 class _LoguruBaseHandler(_BaseHandler):
     def __init__(self, *args: "Any", **kwargs: "Any") -> None:
         if kwargs.get("level"):
-            kwargs["level"] = SENTRY_LEVEL_FROM_LOGURU_LEVEL.get(
+            kwargs["level"] = BUGTRACK_LEVEL_FROM_LOGURU_LEVEL.get(
                 kwargs.get("level", ""), DEFAULT_LEVEL
             )
 
@@ -125,7 +125,7 @@ class _LoguruBaseHandler(_BaseHandler):
 
     def _logging_to_event_level(self, record: "LogRecord") -> str:
         try:
-            return SENTRY_LEVEL_FROM_LOGURU_LEVEL[
+            return BUGTRACK_LEVEL_FROM_LOGURU_LEVEL[
                 LoggingLevels(record.levelno).name
             ].lower()
         except (ValueError, KeyError):
@@ -160,7 +160,7 @@ def loguru_handler(message: "Message") -> None:
         record["level"].no, SEVERITY_TO_OTEL_SEVERITY
     )
 
-    attrs: "dict[str, Any]" = {ATTRIBUTE.SENTRY_ORIGIN: "auto.log.loguru"}
+    attrs: "dict[str, Any]" = {ATTRIBUTE.BUGTRACK_ORIGIN: "auto.log.loguru"}
 
     project_root = client.options["project_root"]
     if record.get("file"):
@@ -192,9 +192,9 @@ def loguru_handler(message: "Message") -> None:
     if isinstance(extra, dict):
         for key, value in extra.items():
             if isinstance(value, (str, int, float, bool)):
-                attrs[f"sentry.message.parameter.{key}"] = value
+                attrs[f"bugtrack.message.parameter.{key}"] = value
             else:
-                attrs[f"sentry.message.parameter.{key}"] = safe_repr(value)
+                attrs[f"bugtrack.message.parameter.{key}"] = safe_repr(value)
 
     bugtracking.get_current_scope()._capture_log(
         {

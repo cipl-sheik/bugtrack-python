@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 from django.template import TemplateSyntaxError
 from django.template.base import Origin
 from django.utils.safestring import mark_safe
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -61,8 +61,8 @@ def patch_templates() -> None:
         with bugtracking.start_span(
             name=_get_template_name_description(self.template_name),
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.TEMPLATE_RENDER,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.TEMPLATE_RENDER,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
             },
         ):
             return real_rendered_content.fget(self)
@@ -84,8 +84,8 @@ def patch_templates() -> None:
     ) -> "django.http.HttpResponse":
         # Inject trace meta tags into template context
         context = context or {}
-        if "sentry_trace_meta" not in context:
-            context["sentry_trace_meta"] = mark_safe(
+        if "bugtrack_trace_meta" not in context:
+            context["bugtrack_trace_meta"] = mark_safe(
                 bugtracking.get_current_scope().trace_propagation_meta()
             )
 
@@ -95,8 +95,8 @@ def patch_templates() -> None:
         with bugtracking.start_span(
             name=_get_template_name_description(template_name),
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.TEMPLATE_RENDER,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.TEMPLATE_RENDER,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
             },
         ):
             return real_render(request, template_name, context, *args, **kwargs)

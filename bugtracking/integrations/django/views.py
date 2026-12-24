@@ -1,7 +1,7 @@
 import functools
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -22,21 +22,21 @@ def patch_views() -> None:
     old_make_view_atomic = BaseHandler.make_view_atomic
     old_render = SimpleTemplateResponse.render
 
-    def sentry_patched_render(self: "SimpleTemplateResponse") -> "Any":
+    def bugtrack_patched_render(self: "SimpleTemplateResponse") -> "Any":
         if bugtracking.get_current_span() is None:
             return old_render(self)
 
         with bugtracking.start_span(
             name="serialize response",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.VIEW_RENDER,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.VIEW_RENDER,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
             },
         ):
             return old_render(self)
 
     @functools.wraps(old_make_view_atomic)
-    def sentry_patched_make_view_atomic(
+    def bugtrack_patched_make_view_atomic(
         self: "Any", *args: "Any", **kwargs: "Any"
     ) -> "Any":
         callback = old_make_view_atomic(self, *args, **kwargs)
@@ -53,15 +53,15 @@ def patch_views() -> None:
 
         return _wrap_sync_view(callback)
 
-    SimpleTemplateResponse.render = sentry_patched_render
-    BaseHandler.make_view_atomic = sentry_patched_make_view_atomic
+    SimpleTemplateResponse.render = bugtrack_patched_render
+    BaseHandler.make_view_atomic = bugtrack_patched_make_view_atomic
 
 
 def _wrap_sync_view(callback: "Any") -> "Any":
     from bugtracking.integrations.django import DjangoIntegration  # noqa: PLC0415
 
     @functools.wraps(callback)
-    def sentry_wrapped_callback(request: "Any", *args: "Any", **kwargs: "Any") -> "Any":
+    def bugtrack_wrapped_callback(request: "Any", *args: "Any", **kwargs: "Any") -> "Any":
         client = bugtracking.get_client()
 
         current_span = bugtracking.get_current_span()
@@ -79,10 +79,10 @@ def _wrap_sync_view(callback: "Any") -> "Any":
         with bugtracking.start_span(
             name=request.resolver_match.view_name,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.VIEW_RENDER,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.VIEW_RENDER,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
             },
         ):
             return callback(request, *args, **kwargs)
 
-    return sentry_wrapped_callback
+    return bugtrack_wrapped_callback

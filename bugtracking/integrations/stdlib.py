@@ -5,13 +5,13 @@ import sys
 from http.client import HTTPConnection, HTTPResponse
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
-from bugtracking.consts import _SENTRY_HEADER_NAMES, OP, SPANDATA
+from bugtracking.consts import _BUGTRACK_HEADER_NAMES, OP, SPANDATA
 from bugtracking.integrations import Integration
 from bugtracking.scope import add_global_event_processor
-from bugtracking.traces import BAGGAGE_HEADER_NAME, SENTRY_TRACE_HEADER_NAME, Span
+from bugtracking.traces import BAGGAGE_HEADER_NAME, BUGTRACK_TRACE_HEADER_NAME, Span
 from bugtracking.tracing_utils import (
     Baggage,
     EnvironHeaders,
@@ -26,7 +26,7 @@ from bugtracking.utils import (
     _get_aws_sigv4_signed_headers_from_url_query_string,
     capture_internal_exceptions,
     ensure_integration_enabled,
-    is_sentry_url,
+    is_bugtrack_url,
     logger,
     parse_url,
     safe_repr,
@@ -80,13 +80,13 @@ def _complete_span(span: "Span") -> None:
 def _get_wrapped_putheader(
     original_putheader: "Callable[..., Any]",
 ) -> "Callable[..., Any]":
-    """Record existing `sentry-trace` and SigV4-signed propagation headers to skip."""
+    """Record existing `bugtrack-trace` and SigV4-signed propagation headers to skip."""
 
     def putheader(self: "HTTPConnection", header: "Any", *values: "Any") -> "Any":
         rv = original_putheader(self, header, *values)
 
         headers_to_skip: "Optional[Set[str]]" = getattr(
-            self, "_sentrysdk_headers_to_skip", None
+            self, "_bugtracksdk_headers_to_skip", None
         )
         if headers_to_skip is None:
             return rv
@@ -98,19 +98,19 @@ def _get_wrapped_putheader(
         else:
             return rv
 
-        # existing `sentry-trace`: skip so it is not duplicated.
-        if normalized_header == SENTRY_TRACE_HEADER_NAME:
+        # existing `bugtrack-trace`: skip so it is not duplicated.
+        if normalized_header == BUGTRACK_TRACE_HEADER_NAME:
             headers_to_skip.add(normalized_header)
 
-        # `baggage` with Sentry members (e.g. merged by the boto3 integration
-        # before signing): skip so Sentry members are not duplicated.
+        # `baggage` with AppRadar members (e.g. merged by the boto3 integration
+        # before signing): skip so AppRadar members are not duplicated.
         if normalized_header == BAGGAGE_HEADER_NAME and values:
             with capture_internal_exceptions():
                 baggage = values[0]
                 if isinstance(baggage, bytes):
                     baggage = baggage.decode("latin-1")
                 if any(
-                    Baggage.SENTRY_PREFIX_REGEX.match(item.strip())
+                    Baggage.BUGTRACK_PREFIX_REGEX.match(item.strip())
                     for item in baggage.split(",")
                 ):
                     headers_to_skip.add(normalized_header)
@@ -126,9 +126,9 @@ def _get_wrapped_putheader(
                         authorization
                     )
                 )
-                # skip signed `sentry-trace` and `baggage`.
+                # skip signed `bugtrack-trace` and `baggage`.
                 headers_to_skip.update(
-                    _SENTRY_HEADER_NAMES.intersection(signed_headers)
+                    _BUGTRACK_HEADER_NAMES.intersection(signed_headers)
                 )
 
         return rv
@@ -142,20 +142,20 @@ def _get_wrapped_endheaders(
     """
     Add unsigned propagation headers immediately before sending.
 
-    `sentry-trace`: add if missing; leave an existing or signed value as-is.
+    `bugtrack-trace`: add if missing; leave an existing or signed value as-is.
     `baggage`: add if missing; append if unsigned since multiple fields are
     allowed and combined (https://www.w3.org/TR/baggage/#baggage-http-header-format);
     leave a signed value as-is since it is part of the SigV4 signature.
     """
 
     def endheaders(self: "HTTPConnection", *args: "Any", **kwargs: "Any") -> "Any":
-        real_url = getattr(self, "_sentrysdk_real_url", None)
-        span = getattr(self, "_sentrysdk_span", None)
+        real_url = getattr(self, "_bugtracksdk_real_url", None)
+        span = getattr(self, "_bugtracksdk_span", None)
 
         try:
             if real_url is not None:
                 with capture_internal_exceptions():
-                    headers_to_skip = getattr(self, "_sentrysdk_headers_to_skip", None)
+                    headers_to_skip = getattr(self, "_bugtracksdk_headers_to_skip", None)
 
                     if headers_to_skip is not None:
                         # presigned URLs list signed names in the query string.
@@ -165,7 +165,7 @@ def _get_wrapped_endheaders(
                             )
                         )
                         headers_to_skip.update(
-                            _SENTRY_HEADER_NAMES.intersection(query_signed_headers)
+                            _BUGTRACK_HEADER_NAMES.intersection(query_signed_headers)
                         )
 
                         for (
@@ -174,7 +174,7 @@ def _get_wrapped_endheaders(
                         ) in bugtracking.get_current_scope().iter_trace_propagation_headers(
                             span=span
                         ):
-                            # skip signed headers and an existing `sentry-trace`.
+                            # skip signed headers and an existing `bugtrack-trace`.
                             if header_name.lower() in headers_to_skip:
                                 continue
 
@@ -188,7 +188,7 @@ def _get_wrapped_endheaders(
                             self.putheader(header_name, header_value)
             return original_endheaders(self, *args, **kwargs)
         finally:
-            self._sentrysdk_real_url = None  # type: ignore[attr-defined]
+            self._bugtracksdk_real_url = None  # type: ignore[attr-defined]
 
     return endheaders
 
@@ -201,15 +201,15 @@ def _get_wrapped_putrequest(
     def putrequest(
         self: "HTTPConnection", method: str, url: str, *args: "Any", **kwargs: "Any"
     ) -> "Any":
-        # existing `sentry-trace` and SigV4-signed propagation headers are skipped.
-        self._sentrysdk_headers_to_skip = set()  # type: ignore[attr-defined]
+        # existing `bugtrack-trace` and SigV4-signed propagation headers are skipped.
+        self._bugtracksdk_headers_to_skip = set()  # type: ignore[attr-defined]
 
         try:
             rv = original_putrequest(self, method, url, *args, **kwargs)
         except BaseException:
             # do not leave partial request state on a reusable connection when
             # the underlying request setup fails.
-            self._sentrysdk_headers_to_skip = None  # type: ignore[attr-defined]
+            self._bugtracksdk_headers_to_skip = None  # type: ignore[attr-defined]
             raise
 
         return rv
@@ -223,7 +223,7 @@ def _patch_aws_connection() -> None:
 
     Botocore signs the request before headers reach HTTPConnection. Wait until
     `endheaders()` to add unsigned propagation headers, after `putheader()` has
-    recorded existing `sentry-trace` and signed field names.
+    recorded existing `bugtrack-trace` and signed field names.
     """
     if AWSHTTPConnection is not None:
         AWSHTTPConnection.putheader = _get_wrapped_putheader(  # type: ignore[method-assign]
@@ -269,7 +269,7 @@ def _install_httplib() -> None:
             port = self.port
 
         client = bugtracking.get_client()
-        if client.get_integration(StdlibIntegration) is None or is_sentry_url(
+        if client.get_integration(StdlibIntegration) is None or is_bugtrack_url(
             client, host
         ):
             return real_putrequest(self, method, url, *args, **kwargs)
@@ -304,7 +304,7 @@ def _install_httplib() -> None:
         if parent_span is not None:
             is_inactive_boto3_span = (
                 client.get_integration("boto3") is not None
-                and parent_span.get_attributes().get(ATTRIBUTE.SENTRY_ORIGIN)
+                and parent_span.get_attributes().get(ATTRIBUTE.BUGTRACK_ORIGIN)
                 == getattr(client.get_integration("boto3"), "origin", None)
                 and not getattr(parent_span, "active", True)
             )
@@ -317,8 +317,8 @@ def _install_httplib() -> None:
                 ),
                 attributes={
                     **attributes,
-                    ATTRIBUTE.SENTRY_ORIGIN: "auto.http.stdlib.httplib",
-                    ATTRIBUTE.SENTRY_OP: OP.HTTP_CLIENT,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: "auto.http.stdlib.httplib",
+                    ATTRIBUTE.BUGTRACK_OP: OP.HTTP_CLIENT,
                     ATTRIBUTE.HTTP_REQUEST_METHOD: method,
                 },
                 # boto3 integration owns span's lifecycle; keep child inactive so it
@@ -329,10 +329,10 @@ def _install_httplib() -> None:
 
         rv = real_putrequest(self, method, url, *args, **kwargs)
 
-        # if `_sentrysdk_headers_to_skip` is set, inject headers in `endheaders()`
+        # if `_bugtracksdk_headers_to_skip` is set, inject headers in `endheaders()`
         # after botocore has supplied the final headers.
         if should_propagate_trace(client, real_url) and not hasattr(
-            self, "_sentrysdk_headers_to_skip"
+            self, "_bugtracksdk_headers_to_skip"
         ):
             for (
                 key,
@@ -347,16 +347,16 @@ def _install_httplib() -> None:
                 )
                 self.putheader(key, value)
         elif should_propagate_trace(client, real_url):
-            self._sentrysdk_real_url = real_url  # type: ignore[attr-defined]
+            self._bugtracksdk_real_url = real_url  # type: ignore[attr-defined]
 
-        self._sentrysdk_span = span  # type: ignore[attr-defined]
-        self._sentrysdk_breadcrumb = breadcrumb  # type: ignore[attr-defined]
+        self._bugtracksdk_span = span  # type: ignore[attr-defined]
+        self._bugtracksdk_breadcrumb = breadcrumb  # type: ignore[attr-defined]
 
         return rv
 
     def getresponse(self: "HTTPConnection", *args: "Any", **kwargs: "Any") -> "Any":
-        span = getattr(self, "_sentrysdk_span", None)
-        breadcrumb = getattr(self, "_sentrysdk_breadcrumb", None)
+        span = getattr(self, "_bugtracksdk_span", None)
+        breadcrumb = getattr(self, "_bugtracksdk_breadcrumb", None)
 
         try:
             rv = real_getresponse(self, *args, **kwargs)
@@ -390,7 +390,7 @@ def _install_httplib() -> None:
         # read, don't finish the span just yet, but save it for ending it later.
         has_body = rv.chunked or (rv.length is not None and rv.length > 0)
         if has_body:
-            rv._sentrysdk_span = span  # type: ignore[attr-defined]
+            rv._bugtracksdk_span = span  # type: ignore[attr-defined]
         else:
             _complete_span(span)
 
@@ -405,12 +405,12 @@ def _install_httplib() -> None:
         try:
             return real_read(self, *args, **kwargs)
         finally:
-            span = getattr(self, "_sentrysdk_span", None)
+            span = getattr(self, "_bugtracksdk_span", None)
             # read() might be called multiple times to consume a single body,
             # so we can't just end the span when read() is done. Instead,
             # try to figure out whether the response body has been fully read.
             if span and (self.fp is None or self.closed):
-                self._sentrysdk_span = None  # type: ignore[attr-defined]
+                self._bugtracksdk_span = None  # type: ignore[attr-defined]
                 _complete_span(span)
 
     def close(self: "HTTPResponse") -> None:
@@ -420,9 +420,9 @@ def _install_httplib() -> None:
         try:
             real_close(self)
         finally:
-            span = getattr(self, "_sentrysdk_span", None)
+            span = getattr(self, "_bugtracksdk_span", None)
             if span is not None:
-                self._sentrysdk_span = None  # type: ignore[attr-defined]
+                self._bugtracksdk_span = None  # type: ignore[attr-defined]
                 _complete_span(span)
 
     _patch_aws_connection()
@@ -472,7 +472,7 @@ def _install_subprocess() -> None:
     old_popen_init = subprocess.Popen.__init__
 
     @ensure_integration_enabled(StdlibIntegration, old_popen_init)
-    def sentry_patched_popen_init(
+    def bugtrack_patched_popen_init(
         self: "subprocess.Popen[Any]", *a: "Any", **kw: "Any"
     ) -> None:
         # Convert from tuple to list to be able to set values.
@@ -512,8 +512,8 @@ def _install_subprocess() -> None:
         with bugtracking.start_span(
             name=description,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.SUBPROCESS,
-                ATTRIBUTE.SENTRY_ORIGIN: "auto.subprocess.stdlib.subprocess",
+                ATTRIBUTE.BUGTRACK_OP: OP.SUBPROCESS,
+                ATTRIBUTE.BUGTRACK_ORIGIN: "auto.subprocess.stdlib.subprocess",
             },
         ) as span:
             for k, v in bugtracking.get_current_scope().iter_trace_propagation_headers(
@@ -535,12 +535,12 @@ def _install_subprocess() -> None:
 
             return rv
 
-    subprocess.Popen.__init__ = sentry_patched_popen_init  # type: ignore
+    subprocess.Popen.__init__ = bugtrack_patched_popen_init  # type: ignore
 
     old_popen_wait = subprocess.Popen.wait
 
     @ensure_integration_enabled(StdlibIntegration, old_popen_wait)
-    def sentry_patched_popen_wait(
+    def bugtrack_patched_popen_wait(
         self: "subprocess.Popen[Any]", *a: "Any", **kw: "Any"
     ) -> "Any":
         if bugtracking.get_current_span() is None:
@@ -548,19 +548,19 @@ def _install_subprocess() -> None:
         with bugtracking.start_span(
             name=OP.SUBPROCESS_WAIT,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.SUBPROCESS_WAIT,
-                ATTRIBUTE.SENTRY_ORIGIN: "auto.subprocess.stdlib.subprocess",
+                ATTRIBUTE.BUGTRACK_OP: OP.SUBPROCESS_WAIT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: "auto.subprocess.stdlib.subprocess",
                 ATTRIBUTE.PROCESS_PID: self.pid,
             },
         ):
             return old_popen_wait(self, *a, **kw)
 
-    subprocess.Popen.wait = sentry_patched_popen_wait  # type: ignore
+    subprocess.Popen.wait = bugtrack_patched_popen_wait  # type: ignore
 
     old_popen_communicate = subprocess.Popen.communicate
 
     @ensure_integration_enabled(StdlibIntegration, old_popen_communicate)
-    def sentry_patched_popen_communicate(
+    def bugtrack_patched_popen_communicate(
         self: "subprocess.Popen[Any]", *a: "Any", **kw: "Any"
     ) -> "Any":
         if bugtracking.get_current_span() is None:
@@ -568,14 +568,14 @@ def _install_subprocess() -> None:
         with bugtracking.start_span(
             name=OP.SUBPROCESS_COMMUNICATE,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.SUBPROCESS_COMMUNICATE,
-                ATTRIBUTE.SENTRY_ORIGIN: "auto.subprocess.stdlib.subprocess",
+                ATTRIBUTE.BUGTRACK_OP: OP.SUBPROCESS_COMMUNICATE,
+                ATTRIBUTE.BUGTRACK_ORIGIN: "auto.subprocess.stdlib.subprocess",
                 ATTRIBUTE.PROCESS_PID: self.pid,
             },
         ):
             return old_popen_communicate(self, *a, **kw)
 
-    subprocess.Popen.communicate = sentry_patched_popen_communicate  # type: ignore
+    subprocess.Popen.communicate = bugtrack_patched_popen_communicate  # type: ignore
 
 
 def get_subprocess_traceparent_headers() -> "EnvironHeaders":

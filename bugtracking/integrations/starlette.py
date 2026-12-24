@@ -7,7 +7,7 @@ from copy import deepcopy
 from json import JSONDecodeError
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking._types import OVER_SIZE_LIMIT_SUBSTITUTE
@@ -25,7 +25,7 @@ from bugtracking.integrations._wsgi_common import (
     _is_json_content_type,
     request_body_within_bounds,
 )
-from bugtracking.integrations.asgi import SentryAsgiMiddleware
+from bugtracking.integrations.asgi import AsgiMiddleware
 from bugtracking.traces import SegmentNameSource, Span
 from bugtracking.utils import (
     AnnotatedValue,
@@ -169,15 +169,15 @@ def _enable_span_for_middleware(
             return bugtracking.start_span(
                 name=name,
                 attributes={
-                    ATTRIBUTE.SENTRY_OP: op,
-                    ATTRIBUTE.SENTRY_ORIGIN: StarletteIntegration.origin,
+                    ATTRIBUTE.BUGTRACK_OP: op,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: StarletteIntegration.origin,
                     ATTRIBUTE.MIDDLEWARE_NAME: middleware_name,
                 },
             )
 
         with _start_middleware_span(op=OP.MIDDLEWARE, name=middleware_name):
             # Creating spans for the "receive" callback
-            async def _sentry_receive(*args: "Any", **kwargs: "Any") -> "Any":
+            async def _bugtrack_receive(*args: "Any", **kwargs: "Any") -> "Any":
                 with _start_middleware_span(
                     op=OP.MIDDLEWARE,
                     name=getattr(receive, "__qualname__", str(receive)),
@@ -185,11 +185,11 @@ def _enable_span_for_middleware(
                     return await receive(*args, **kwargs)
 
             receive_name = getattr(receive, "__name__", str(receive))
-            receive_patched = receive_name == "_sentry_receive"
-            new_receive = _sentry_receive if not receive_patched else receive
+            receive_patched = receive_name == "_bugtrack_receive"
+            new_receive = _bugtrack_receive if not receive_patched else receive
 
             # Creating spans for the "send" callback
-            async def _sentry_send(*args: "Any", **kwargs: "Any") -> "Any":
+            async def _bugtrack_send(*args: "Any", **kwargs: "Any") -> "Any":
                 with _start_middleware_span(
                     op=OP.MIDDLEWARE,
                     name=getattr(send, "__qualname__", str(send)),
@@ -197,15 +197,15 @@ def _enable_span_for_middleware(
                     return await send(*args, **kwargs)
 
             send_name = getattr(send, "__name__", str(send))
-            send_patched = send_name == "_sentry_send"
-            new_send = _sentry_send if not send_patched else send
+            send_patched = send_name == "_bugtrack_send"
+            new_send = _bugtrack_send if not send_patched else send
 
             return await old_call(app, scope, new_receive, new_send, **kwargs)
 
     not_yet_patched = old_call.__name__ not in [
         "_create_span_call",
-        "_sentry_authenticationmiddleware_call",
-        "_sentry_exceptionmiddleware_call",
+        "_bugtrack_authenticationmiddleware_call",
+        "_bugtrack_exceptionmiddleware_call",
     ]
 
     if not_yet_patched:
@@ -231,17 +231,17 @@ def patch_exception_middleware(middleware_class: "Any") -> None:
     """
     old_middleware_init = middleware_class.__init__
 
-    not_yet_patched = "_sentry_middleware_init" not in str(old_middleware_init)
+    not_yet_patched = "_bugtrack_middleware_init" not in str(old_middleware_init)
 
     if not_yet_patched:
 
-        def _sentry_middleware_init(self: "Any", *args: "Any", **kwargs: "Any") -> None:
+        def _bugtrack_middleware_init(self: "Any", *args: "Any", **kwargs: "Any") -> None:
             old_middleware_init(self, *args, **kwargs)
 
             # Patch existing exception handlers
             old_handlers = self._exception_handlers.copy()
 
-            async def _sentry_patched_exception_handler(
+            async def _bugtrack_patched_exception_handler(
                 self: "Any", *args: "Any", **kwargs: "Any"
             ) -> None:
                 integration = bugtracking.get_client().get_integration(
@@ -275,13 +275,13 @@ def patch_exception_middleware(middleware_class: "Any") -> None:
                     return old_handler(self, *args, **kwargs)
 
             for key in self._exception_handlers.keys():
-                self._exception_handlers[key] = _sentry_patched_exception_handler
+                self._exception_handlers[key] = _bugtrack_patched_exception_handler
 
-        middleware_class.__init__ = _sentry_middleware_init
+        middleware_class.__init__ = _bugtrack_middleware_init
 
         old_call = middleware_class.__call__
 
-        async def _sentry_exceptionmiddleware_call(
+        async def _bugtrack_exceptionmiddleware_call(
             self: "Dict[str, Any]",
             scope: "Dict[str, Any]",
             receive: "Callable[[], Awaitable[Dict[str, Any]]]",
@@ -292,23 +292,23 @@ def patch_exception_middleware(middleware_class: "Any") -> None:
             # middleware sets the user in the scope and then (in the same function)
             # calls this exception middleware. In case there is no exception (or no handler
             # for the type of exception occurring) then the exception bubbles up and setting the
-            # user information into the sentry scope is done in auth middleware and the
-            # ASGI middleware will then send everything to Sentry and this is fine.
+            # user information into the bugtrack scope is done in auth middleware and the
+            # ASGI middleware will then send everything to AppRadar and this is fine.
             # But if there is an exception happening that the exception middleware here
-            # has a handler for, it will send the exception directly to Sentry, so we need
+            # has a handler for, it will send the exception directly to AppRadar, so we need
             # the user information right now.
             # This is why we do it here.
-            _add_user_to_sentry_scope(scope)
+            _add_user_to_bugtrack_scope(scope)
             await old_call(self, scope, receive, send)
 
-        middleware_class.__call__ = _sentry_exceptionmiddleware_call
+        middleware_class.__call__ = _bugtrack_exceptionmiddleware_call
 
 
 @ensure_integration_enabled(StarletteIntegration)
-def _add_user_to_sentry_scope(scope: "Dict[str, Any]") -> None:
+def _add_user_to_bugtrack_scope(scope: "Dict[str, Any]") -> None:
     """
     Extracts user information from the ASGI scope and
-    adds it to Sentry's scope.
+    adds it to AppRadar's scope.
     """
     if "user" not in scope:
         return
@@ -332,30 +332,30 @@ def _add_user_to_sentry_scope(scope: "Dict[str, Any]") -> None:
     if email:
         user_info.setdefault("email", starlette_user.email)
 
-    sentry_scope = bugtracking.get_isolation_scope()
-    sentry_scope.set_user(user_info)
+    bugtrack_scope = bugtracking.get_isolation_scope()
+    bugtrack_scope.set_user(user_info)
 
 
 def patch_authentication_middleware(middleware_class: "Any") -> None:
     """
-    Add user information to Sentry scope.
+    Add user information to AppRadar scope.
     """
     old_call = middleware_class.__call__
 
-    not_yet_patched = "_sentry_authenticationmiddleware_call" not in str(old_call)
+    not_yet_patched = "_bugtrack_authenticationmiddleware_call" not in str(old_call)
 
     if not_yet_patched:
 
-        async def _sentry_authenticationmiddleware_call(
+        async def _bugtrack_authenticationmiddleware_call(
             self: "Dict[str, Any]",
             scope: "Dict[str, Any]",
             receive: "Callable[[], Awaitable[Dict[str, Any]]]",
             send: "Callable[[Dict[str, Any]], Awaitable[None]]",
         ) -> None:
-            _add_user_to_sentry_scope(scope)
+            _add_user_to_bugtrack_scope(scope)
             await old_call(self, scope, receive, send)
 
-        middleware_class.__call__ = _sentry_authenticationmiddleware_call
+        middleware_class.__call__ = _bugtrack_authenticationmiddleware_call
 
 
 def patch_middlewares() -> None:
@@ -365,13 +365,13 @@ def patch_middlewares() -> None:
     """
     old_middleware_init = Middleware.__init__
 
-    not_yet_patched = "_sentry_middleware_init" not in str(old_middleware_init)
+    not_yet_patched = "_bugtrack_middleware_init" not in str(old_middleware_init)
     if not_yet_patched:
 
-        def _sentry_middleware_init(
+        def _bugtrack_middleware_init(
             self: "Any", cls: "Any", *args: "Any", **kwargs: "Any"
         ) -> None:
-            if cls == SentryAsgiMiddleware:
+            if cls == AsgiMiddleware:
                 return old_middleware_init(self, cls, *args, **kwargs)
 
             span_enabled_cls = _enable_span_for_middleware(cls)
@@ -383,23 +383,23 @@ def patch_middlewares() -> None:
             if cls == ExceptionMiddleware:
                 patch_exception_middleware(cls)
 
-        Middleware.__init__ = _sentry_middleware_init  # type: ignore[method-assign]
+        Middleware.__init__ = _bugtrack_middleware_init  # type: ignore[method-assign]
 
 
 def patch_asgi_app(root_path_in_path: "_RootPathInPath") -> None:
     """
-    Instrument Starlette ASGI app using the SentryAsgiMiddleware.
+    Instrument Starlette ASGI app using the AsgiMiddleware.
     """
     old_app = Starlette.__call__
 
-    async def _sentry_patched_asgi_app(
+    async def _bugtrack_patched_asgi_app(
         self: "Starlette", scope: "StarletteScope", receive: "Receive", send: "Send"
     ) -> None:
         integration = bugtracking.get_client().get_integration(StarletteIntegration)
         if integration is None:
             return await old_app(self, scope, receive, send)
 
-        middleware = SentryAsgiMiddleware(
+        middleware = AsgiMiddleware(
             lambda *a, **kw: old_app(self, *a, **kw),
             mechanism_type=StarletteIntegration.identifier,
             span_origin=StarletteIntegration.origin,
@@ -414,7 +414,7 @@ def patch_asgi_app(root_path_in_path: "_RootPathInPath") -> None:
 
         return await middleware(scope, receive, send)
 
-    Starlette.__call__ = _sentry_patched_asgi_app  # type: ignore[method-assign]
+    Starlette.__call__ = _bugtrack_patched_asgi_app  # type: ignore[method-assign]
 
 
 # This was vendored in from Starlette to support Starlette 0.19.1 because
@@ -490,7 +490,7 @@ async def _wrap_async_handler(
         source=name_source,
     )
 
-    sentry_scope = bugtracking.get_isolation_scope()
+    bugtrack_scope = bugtracking.get_isolation_scope()
     extractor = StarletteRequestExtractor(request)
     attach_request_data = (
         "incoming_request" in client.options["data_collection"]["http_bodies"]
@@ -515,8 +515,8 @@ async def _wrap_async_handler(
 
         return event_processor
 
-    sentry_scope._name = StarletteIntegration.identifier
-    sentry_scope.add_event_processor(
+    bugtrack_scope._name = StarletteIntegration.identifier
+    bugtrack_scope.add_event_processor(
         _make_request_event_processor(request, integration)
     )
 
@@ -544,36 +544,36 @@ def _update_active_thread() -> None:
 
 
 def _wrap_sync_handler(handler: "Callable[..., Any]") -> "Callable[..., Any]":
-    if getattr(handler, "_sentry_patched", False):
+    if getattr(handler, "_bugtrack_patched", False):
         return handler
 
     @functools.wraps(handler)
-    def _sentry_sync_handler(*args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_sync_handler(*args: "Any", **kwargs: "Any") -> "Any":
         _update_active_thread()
         return handler(*args, **kwargs)
 
-    _sentry_sync_handler._sentry_patched = True  # type: ignore[attr-defined]
-    return _sentry_sync_handler
+    _bugtrack_sync_handler._bugtrack_patched = True  # type: ignore[attr-defined]
+    return _bugtrack_sync_handler
 
 
 def patch_request_response() -> None:
     old_request_response = starlette.routing.request_response
 
-    def _sentry_request_response(func: "Callable[[Any], Any]") -> "ASGIApp":
+    def _bugtrack_request_response(func: "Callable[[Any], Any]") -> "ASGIApp":
         old_func = func
 
         is_coroutine = _is_async_callable(old_func)
         if is_coroutine:
 
-            async def _sentry_async_func(*args: "Any", **kwargs: "Any") -> "Any":
+            async def _bugtrack_async_func(*args: "Any", **kwargs: "Any") -> "Any":
                 return await _wrap_async_handler(old_func, *args, **kwargs)
 
-            func = _sentry_async_func
+            func = _bugtrack_async_func
 
         else:
 
             @functools.wraps(old_func)
-            def _sentry_sync_func(*args: "Any", **kwargs: "Any") -> "Any":
+            def _bugtrack_sync_func(*args: "Any", **kwargs: "Any") -> "Any":
                 client = bugtracking.get_client()
 
                 integration = client.get_integration(StarletteIntegration)
@@ -582,7 +582,7 @@ def patch_request_response() -> None:
 
                 _update_active_thread()
 
-                sentry_scope = bugtracking.get_isolation_scope()
+                bugtrack_scope = bugtracking.get_isolation_scope()
 
                 request = args[0]
 
@@ -623,18 +623,18 @@ def patch_request_response() -> None:
 
                     return event_processor
 
-                sentry_scope._name = StarletteIntegration.identifier
-                sentry_scope.add_event_processor(
+                bugtrack_scope._name = StarletteIntegration.identifier
+                bugtrack_scope.add_event_processor(
                     _make_request_event_processor(request, integration)
                 )
 
                 return old_func(*args, **kwargs)
 
-            func = _sentry_sync_func
+            func = _bugtrack_sync_func
 
         return old_request_response(func)
 
-    starlette.routing.request_response = _sentry_request_response
+    starlette.routing.request_response = _bugtrack_request_response
 
 
 def patch_templates() -> None:
@@ -654,37 +654,37 @@ def patch_templates() -> None:
 
     old_jinja2templates_init = Jinja2Templates.__init__
 
-    not_yet_patched = "_sentry_jinja2templates_init" not in str(
+    not_yet_patched = "_bugtrack_jinja2templates_init" not in str(
         old_jinja2templates_init
     )
 
     if not_yet_patched:
 
-        def _sentry_jinja2templates_init(
+        def _bugtrack_jinja2templates_init(
             self: "Jinja2Templates", *args: "Any", **kwargs: "Any"
         ) -> None:
-            def add_sentry_trace_meta(request: "Request") -> "Dict[str, Any]":
+            def add_bugtrack_trace_meta(request: "Request") -> "Dict[str, Any]":
                 trace_meta = Markup(
                     bugtracking.get_current_scope().trace_propagation_meta()
                 )
                 return {
-                    "sentry_trace_meta": trace_meta,
+                    "bugtrack_trace_meta": trace_meta,
                 }
 
             kwargs.setdefault("context_processors", [])
 
-            if add_sentry_trace_meta not in kwargs["context_processors"]:
-                kwargs["context_processors"].append(add_sentry_trace_meta)
+            if add_bugtrack_trace_meta not in kwargs["context_processors"]:
+                kwargs["context_processors"].append(add_bugtrack_trace_meta)
 
             return old_jinja2templates_init(self, *args, **kwargs)
 
-        Jinja2Templates.__init__ = _sentry_jinja2templates_init  # type: ignore[method-assign]
+        Jinja2Templates.__init__ = _bugtrack_jinja2templates_init  # type: ignore[method-assign]
 
 
 class StarletteRequestExtractor:
     """
     Extracts useful information from the Starlette request
-    (like form data or cookies) and adds it to the Sentry event.
+    (like form data or cookies) and adds it to the AppRadar event.
     """
 
     def __init__(self: "StarletteRequestExtractor", request: "Request") -> None:

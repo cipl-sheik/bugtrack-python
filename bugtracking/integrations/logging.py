@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.client import BaseClient
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from typing import Any, Dict, Optional
 
 
-# Logs of this severity and above will be captured as Sentry logs
+# Logs of this severity and above will be captured as AppRadar logs
 DEFAULT_LEVEL = logging.INFO
 # Logs of this severity and above will be captured as breadcrumbs
 DEFAULT_LEVEL_FOR_BREADCRUMBS = logging.INFO
@@ -57,14 +57,14 @@ SEVERITY_TO_OTEL_SEVERITY = {
 # Note: Ignoring by logger name here is better than mucking with thread-locals.
 # We do not necessarily know whether thread-locals work 100% correctly in the user's environment.
 #
-# Events/breadcrumbs and Sentry Logs have separate ignore lists so that
+# Events/breadcrumbs and AppRadar Logs have separate ignore lists so that
 # framework loggers silenced for events (e.g. django.server) can still be
-# captured as Sentry Logs.
+# captured as AppRadar Logs.
 _IGNORED_LOGGERS_EVENTS = set(
     ["bugtracking.errors", "urllib3.connectionpool", "urllib3.connection"]
 )
 
-_IGNORED_LOGGERS_SENTRY_LOGS = set(
+_IGNORED_LOGGERS_BUGTRACK_LOGS = set(
     ["bugtracking.errors", "urllib3.connectionpool", "urllib3.connection"]
 )
 
@@ -77,7 +77,7 @@ def ignore_logger_for_events(
     use this to prevent their actions being recorded as breadcrumbs. Exposed
     to users as a way to quiet spammy loggers.
 
-    This does **not** affect Sentry Logs — use
+    This does **not** affect AppRadar Logs — use
     :py:func:`ignore_logger` for that.
 
     :param name: The name of the logger to ignore (same string you would pass to ``logging.getLogger``).
@@ -88,12 +88,12 @@ def ignore_logger_for_events(
 def ignore_logger(
     name: str,
 ) -> None:
-    """This disables recording as Sentry Logs calls to a logger of a
+    """This disables recording as AppRadar Logs calls to a logger of a
     specific name.
 
     :param name: The name of the logger to ignore (same string you would pass to ``logging.getLogger``).
     """
-    _IGNORED_LOGGERS_SENTRY_LOGS.add(name)
+    _IGNORED_LOGGERS_BUGTRACK_LOGS.add(name)
 
 
 def unignore_logger_for_events(
@@ -111,11 +111,11 @@ def unignore_logger(
     name: str,
 ) -> None:
     """Reverts a previous :py:func:`ignore_logger` call,
-    re-enabling recording of Sentry Logs for the named logger.
+    re-enabling recording of AppRadar Logs for the named logger.
 
     :param name: The name of the logger to unignore.
     """
-    _IGNORED_LOGGERS_SENTRY_LOGS.discard(name)
+    _IGNORED_LOGGERS_BUGTRACK_LOGS.discard(name)
 
 
 class LoggingIntegration(Integration):
@@ -131,9 +131,9 @@ class LoggingIntegration(Integration):
         Initialize the standard library logging integration.
 
         - `level`: Logs with severity of this level and above will be captured
-          as Sentry logs.
+          as AppRadar logs.
         - `event_level`: Logs with severity of this level and above will be
-          captured as Sentry events.
+          captured as AppRadar events.
         - `breadcrumb_level`: Logs with this severity and above will be captured
           as breadcrumbs.
         """
@@ -175,11 +175,11 @@ class LoggingIntegration(Integration):
     def setup_once() -> None:
         old_callhandlers = logging.Logger.callHandlers
 
-        def sentry_patched_callhandlers(self: "Any", record: "LogRecord") -> "Any":
+        def bugtrack_patched_callhandlers(self: "Any", record: "LogRecord") -> "Any":
             # keeping a local reference because the
             # global might be discarded on shutdown
             ignored_loggers_events = _IGNORED_LOGGERS_EVENTS
-            ignored_loggers_sentry_logs = _IGNORED_LOGGERS_SENTRY_LOGS
+            ignored_loggers_bugtrack_logs = _IGNORED_LOGGERS_BUGTRACK_LOGS
 
             try:
                 return old_callhandlers(self, record)
@@ -194,23 +194,23 @@ class LoggingIntegration(Integration):
                     ignored_loggers_events is not None
                     and name not in ignored_loggers_events
                 )
-                handle_sentry_logs = (
-                    ignored_loggers_sentry_logs is not None
-                    and name not in ignored_loggers_sentry_logs
+                handle_bugtrack_logs = (
+                    ignored_loggers_bugtrack_logs is not None
+                    and name not in ignored_loggers_bugtrack_logs
                 )
 
-                if handle_events or handle_sentry_logs:
+                if handle_events or handle_bugtrack_logs:
                     integration = bugtracking.get_client().get_integration(
                         LoggingIntegration
                     )
                     if integration is not None:
-                        if handle_sentry_logs:
+                        if handle_bugtrack_logs:
                             integration._handle_logs_record(record)
                         if handle_events:
                             integration._handle_event_record(record)
                             integration._handle_breadcrumb_record(record)
 
-        logging.Logger.callHandlers = sentry_patched_callhandlers  # type: ignore
+        logging.Logger.callHandlers = bugtrack_patched_callhandlers  # type: ignore
 
 
 class _BaseHandler(logging.Handler):
@@ -260,7 +260,7 @@ class _BaseHandler(logging.Handler):
 
 class EventHandler(_BaseHandler):
     """
-    A logging handler that emits Sentry events for each log record.
+    A logging handler that emits AppRadar events for each log record.
     """
 
     def _can_record(self, record: "LogRecord") -> bool:
@@ -290,7 +290,7 @@ class EventHandler(_BaseHandler):
         # exc_info may also be any falsy value due to Python stdlib being
         # liberal with what it receives and Celery's billiard being "liberal"
         # with what it sends. See
-        # https://github.com/getsentry/sentry-python/issues/904
+        # https://github.com/cipl-sheik/bugtrack-python/issues/904
         if record.exc_info and record.exc_info[0] is not None:
             event, hint = event_from_exception(
                 record.exc_info,
@@ -385,12 +385,12 @@ class BreadcrumbHandler(_BaseHandler):
 
 class LogsHandler(_BaseHandler):
     """
-    A logging handler that records Sentry logs for each Python log record.
+    A logging handler that records AppRadar logs for each Python log record.
     """
 
     def _can_record(self, record: "LogRecord") -> bool:
         """Prevents ignored loggers from recording"""
-        for logger in _IGNORED_LOGGERS_SENTRY_LOGS:
+        for logger in _IGNORED_LOGGERS_BUGTRACK_LOGS:
             if fnmatch(record.name.strip(), logger):
                 return False
         return True
@@ -416,14 +416,14 @@ class LogsHandler(_BaseHandler):
         project_root = client.options["project_root"]
 
         attrs: "Any" = self._extra_from_record(record)
-        attrs[ATTRIBUTE.SENTRY_ORIGIN] = "auto.log.stdlib"
+        attrs[ATTRIBUTE.BUGTRACK_ORIGIN] = "auto.log.stdlib"
 
         parameters_set = False
         if record.args is not None:
             if isinstance(record.args, tuple):
                 parameters_set = bool(record.args)
                 for i, arg in enumerate(record.args):
-                    attrs[f"sentry.message.parameter.{i}"] = (
+                    attrs[f"bugtrack.message.parameter.{i}"] = (
                         arg
                         if isinstance(arg, (str, float, int, bool))
                         else safe_repr(arg)
@@ -431,7 +431,7 @@ class LogsHandler(_BaseHandler):
             elif isinstance(record.args, dict):
                 parameters_set = bool(record.args)
                 for key, value in record.args.items():
-                    attrs[f"sentry.message.parameter.{key}"] = (
+                    attrs[f"bugtrack.message.parameter.{key}"] = (
                         value
                         if isinstance(value, (str, float, int, bool))
                         else safe_repr(value)
@@ -439,8 +439,8 @@ class LogsHandler(_BaseHandler):
 
         if parameters_set and isinstance(record.msg, str):
             # only include template if there is at least one
-            # sentry.message.parameter.X set
-            attrs[ATTRIBUTE.SENTRY_MESSAGE_TEMPLATE] = record.msg
+            # bugtrack.message.parameter.X set
+            attrs[ATTRIBUTE.BUGTRACK_MESSAGE_TEMPLATE] = record.msg
 
         if record.lineno:
             attrs[ATTRIBUTE.CODE_LINE_NUMBER] = record.lineno

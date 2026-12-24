@@ -1,7 +1,7 @@
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.ai.utils import (
@@ -125,8 +125,8 @@ def _wrap_pregel_invoke(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name=f"invoke_agent {graph_name}".strip() if graph_name else "invoke_agent",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_INVOKE_AGENT,
-                ATTRIBUTE.SENTRY_ORIGIN: LanggraphIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_INVOKE_AGENT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: LanggraphIntegration.origin,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "invoke_agent",
             },
         ) as span:
@@ -172,8 +172,8 @@ def _wrap_pregel_ainvoke(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name=f"invoke_agent {graph_name}".strip() if graph_name else "invoke_agent",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_INVOKE_AGENT,
-                ATTRIBUTE.SENTRY_ORIGIN: LanggraphIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_INVOKE_AGENT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: LanggraphIntegration.origin,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "invoke_agent",
             },
         ) as span:

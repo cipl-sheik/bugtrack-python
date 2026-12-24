@@ -1,10 +1,10 @@
 """
-Code used for the Queries module in Sentry
+Code used for the Queries module in AppRadar
 """
 
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 from bugtracking.consts import OP
 from bugtracking.integrations.redis.utils import _get_safe_command

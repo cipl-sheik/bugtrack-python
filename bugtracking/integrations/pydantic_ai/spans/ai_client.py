@@ -1,7 +1,7 @@
 import json
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.ai.utils import (
@@ -293,8 +293,8 @@ def ai_client_context(
     context = _AgentFrameworkChatGenerationContext(
         name=f"chat {model_name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-            ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+            ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
             ATTRIBUTE.GEN_AI_OPERATION_NAME: "chat",
         },
     )

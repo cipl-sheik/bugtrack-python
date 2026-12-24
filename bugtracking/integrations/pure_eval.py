@@ -63,18 +63,18 @@ class PureEvalIntegration(Integration):
             for exception, (_exc_type, _exc_value, exc_tb) in zip(
                 reversed(values), walk_exception_chain(exc_info)
             ):
-                sentry_frames = [
+                bugtrack_frames = [
                     frame
                     for frame in exception.get("stacktrace", {}).get("frames", [])
                     if frame.get("function")
                 ]
                 tbs = list(iter_stacks(exc_tb))
-                if len(sentry_frames) != len(tbs):
+                if len(bugtrack_frames) != len(tbs):
                     continue
 
-                for sentry_frame, tb in zip(sentry_frames, tbs):
-                    sentry_frame["vars"] = (
-                        pure_eval_frame(tb.tb_frame) or sentry_frame["vars"]
+                for bugtrack_frame, tb in zip(bugtrack_frames, tbs):
+                    bugtrack_frame["vars"] = (
+                        pure_eval_frame(tb.tb_frame) or bugtrack_frame["vars"]
                     )
             return event
 

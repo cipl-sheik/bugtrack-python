@@ -12,7 +12,7 @@ from re import Pattern
 from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -25,7 +25,7 @@ from bugtracking.utils import (
     _module_in_list,
     capture_internal_exceptions,
     filename_for_module,
-    is_sentry_url,
+    is_bugtrack_url,
     is_valid_sample_rate,
     logger,
     match_regex_list,
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from bugtracking.utils import ParsedUrl
 
 
-SENTRY_TRACE_REGEX = re.compile(
+BUGTRACK_TRACE_REGEX = re.compile(
     "^[ \t]*"  # whitespace
     "([0-9a-f]{32})?"  # trace_id
     "-?([0-9a-f]{16})?"  # span_id
@@ -146,8 +146,8 @@ def record_sql_queries(
         name="<unknown SQL query>" if query is None else query,
         attributes={
             **(attributes or {}),
-            ATTRIBUTE.SENTRY_ORIGIN: span_origin,
-            ATTRIBUTE.SENTRY_OP: span_op_override_value
+            ATTRIBUTE.BUGTRACK_ORIGIN: span_origin,
+            ATTRIBUTE.BUGTRACK_OP: span_op_override_value
             if span_op_override_value
             else OP.DB,
             **additional_attributes,
@@ -414,11 +414,11 @@ def add_http_request_source(span: "bugtracking.traces.Span") -> None:
     )
 
 
-def extract_sentrytrace_data(
+def extract_bugtracktrace_data(
     header: "Optional[str]",
 ) -> "Optional[Dict[str, Union[str, bool, None]]]":
     """
-    Given a `sentry-trace` header string, return a dictionary of data.
+    Given a `bugtrack-trace` header string, return a dictionary of data.
     """
     if not header:
         return None
@@ -434,7 +434,7 @@ def extract_sentrytrace_data(
     if header.startswith("00-") and header.endswith("-00"):
         header = header[3:-3]
 
-    match = SENTRY_TRACE_REGEX.match(header)
+    match = BUGTRACK_TRACE_REGEX.match(header)
     if not match:
         return None
 
@@ -475,7 +475,7 @@ def _format_sql(cursor: "Any", sql: str) -> "Optional[str]":
 
 class PropagationContext:
     """
-    The PropagationContext represents the data of a trace in Sentry.
+    The PropagationContext represents the data of a trace in AppRadar.
     """
 
     __slots__ = (
@@ -497,7 +497,7 @@ class PropagationContext:
         baggage: "Optional[Baggage]" = None,
     ) -> None:
         self._trace_id = trace_id
-        """The trace id of the Sentry trace."""
+        """The trace id of the AppRadar trace."""
 
         self._span_id = span_id
         """The span id of the currently executing span."""
@@ -527,11 +527,11 @@ class PropagationContext:
         propagation_context = PropagationContext()
         normalized_data = normalize_incoming_data(incoming_data)
 
-        sentry_trace_header = normalized_data.get(SENTRY_TRACE_HEADER_NAME)
-        sentrytrace_data = extract_sentrytrace_data(sentry_trace_header)
+        bugtrack_trace_header = normalized_data.get(BUGTRACK_TRACE_HEADER_NAME)
+        bugtracktrace_data = extract_bugtracktrace_data(bugtrack_trace_header)
 
-        # nothing to propagate if no sentry-trace
-        if sentrytrace_data is None:
+        # nothing to propagate if no bugtrack-trace
+        if bugtracktrace_data is None:
             return propagation_context
 
         baggage_header = normalized_data.get(BAGGAGE_HEADER_NAME)
@@ -542,7 +542,7 @@ class PropagationContext:
         if not _should_continue_trace(baggage):
             return propagation_context
 
-        propagation_context.update(sentrytrace_data)
+        propagation_context.update(bugtracktrace_data)
         if baggage:
             propagation_context.baggage = baggage
 
@@ -552,7 +552,7 @@ class PropagationContext:
 
     @property
     def trace_id(self) -> str:
-        """The trace id of the Sentry trace."""
+        """The trace id of the AppRadar trace."""
         if not self._trace_id:
             # New trace, don't fill in sample_rand
             self._trace_id = uuid.uuid4().hex
@@ -589,9 +589,9 @@ class PropagationContext:
 
     def iter_headers(self) -> "Iterator[Tuple[str, str]]":
         """
-        Creates a generator which returns the propagation_context's ``sentry-trace`` and ``baggage`` headers.
+        Creates a generator which returns the propagation_context's ``bugtrack-trace`` and ``baggage`` headers.
         """
-        yield SENTRY_TRACE_HEADER_NAME, self.to_traceparent()
+        yield BUGTRACK_TRACE_HEADER_NAME, self.to_traceparent()
 
         baggage = self.get_baggage().serialize()
         if baggage:
@@ -643,7 +643,7 @@ class PropagationContext:
         if self.baggage is None:
             return
 
-        sample_rand = try_convert(float, self.baggage.sentry_items.get("sample_rand"))
+        sample_rand = try_convert(float, self.baggage.bugtrack_items.get("sample_rand"))
         if sample_rand is not None and 0 <= sample_rand < 1:
             # sample_rand is present and valid, so don't overwrite it
             return
@@ -666,21 +666,21 @@ class PropagationContext:
             )
             return
 
-        self.baggage.sentry_items["sample_rand"] = f"{sample_rand:.6f}"
+        self.baggage.bugtrack_items["sample_rand"] = f"{sample_rand:.6f}"
 
     def _sample_rand(self) -> "Optional[str]":
         """Convenience method to get the sample_rand value from the baggage."""
         if self.baggage is None:
             return None
 
-        return self.baggage.sentry_items.get("sample_rand")
+        return self.baggage.bugtrack_items.get("sample_rand")
 
     def _sample_rate(self) -> "Optional[float]":
         """Convenience method to get the sample_rate value from the baggage."""
         if self.baggage is None:
             return None
 
-        return try_convert(float, self.baggage.sentry_items.get("sample_rate"))
+        return try_convert(float, self.baggage.bugtrack_items.get("sample_rate"))
 
 
 class Baggage:
@@ -692,18 +692,18 @@ class Baggage:
     it is the caller's responsibility to enforce this restriction.
     """
 
-    __slots__ = ("sentry_items", "third_party_items", "mutable")
+    __slots__ = ("bugtrack_items", "third_party_items", "mutable")
 
-    SENTRY_PREFIX = "sentry-"
-    SENTRY_PREFIX_REGEX = re.compile("^sentry-")
+    BUGTRACK_PREFIX = "bugtrack-"
+    BUGTRACK_PREFIX_REGEX = re.compile("^bugtrack-")
 
     def __init__(
         self,
-        sentry_items: "Dict[str, str]",
+        bugtrack_items: "Dict[str, str]",
         third_party_items: str = "",
         mutable: bool = True,
     ):
-        self.sentry_items = sentry_items
+        self.bugtrack_items = bugtrack_items
         self.third_party_items = third_party_items
         self.mutable = mutable
 
@@ -715,9 +715,9 @@ class Baggage:
         _sample_rand: "Optional[str]" = None,
     ) -> "Baggage":
         """
-        freeze if incoming header already has sentry baggage
+        freeze if incoming header already has bugtrack baggage
         """
-        sentry_items = {}
+        bugtrack_items = {}
         third_party_items = ""
         mutable = True
 
@@ -730,101 +730,101 @@ class Baggage:
                     item = item.strip()
                     key, val = item.split("=", 1)
                     key, val = key.strip(), val.strip()
-                    if Baggage.SENTRY_PREFIX_REGEX.match(key):
+                    if Baggage.BUGTRACK_PREFIX_REGEX.match(key):
                         baggage_key = unquote(key.split("-")[1])
-                        sentry_items[baggage_key] = unquote(val)
+                        bugtrack_items[baggage_key] = unquote(val)
                         mutable = False
                     else:
                         third_party_items += ("," if third_party_items else "") + item
 
         if _sample_rand is not None:
-            sentry_items["sample_rand"] = str(_sample_rand)
+            bugtrack_items["sample_rand"] = str(_sample_rand)
             mutable = False
 
-        return Baggage(sentry_items, third_party_items, mutable)
+        return Baggage(bugtrack_items, third_party_items, mutable)
 
     @classmethod
     def populate_from_propagation_context(
         cls, propagation_context: "PropagationContext"
     ) -> "Baggage":
-        sentry_items: "Dict[str, str]" = {}
+        bugtrack_items: "Dict[str, str]" = {}
         third_party_items = ""
         mutable = False
 
         client = bugtracking.get_client()
 
         if not client.is_active():
-            return Baggage(sentry_items)
+            return Baggage(bugtrack_items)
 
         options = client.options
 
-        sentry_items["trace_id"] = propagation_context.trace_id
+        bugtrack_items["trace_id"] = propagation_context.trace_id
 
         if options.get("environment"):
-            sentry_items["environment"] = options["environment"]
+            bugtrack_items["environment"] = options["environment"]
 
         if options.get("release"):
-            sentry_items["release"] = options["release"]
+            bugtrack_items["release"] = options["release"]
 
         if client.parsed_dsn:
-            sentry_items["public_key"] = client.parsed_dsn.public_key
+            bugtrack_items["public_key"] = client.parsed_dsn.public_key
             if client.parsed_dsn.org_id:
-                sentry_items["org_id"] = client.parsed_dsn.org_id
+                bugtrack_items["org_id"] = client.parsed_dsn.org_id
 
         if options.get("traces_sample_rate"):
-            sentry_items["sample_rate"] = str(options["traces_sample_rate"])
+            bugtrack_items["sample_rate"] = str(options["traces_sample_rate"])
 
-        return Baggage(sentry_items, third_party_items, mutable)
+        return Baggage(bugtrack_items, third_party_items, mutable)
 
     @classmethod
     def populate_from_segment(cls, segment: "Span") -> "Baggage":
         """
-        Populate fresh baggage entry with sentry_items and make it immutable
+        Populate fresh baggage entry with bugtrack_items and make it immutable
         if this is the head SDK which originates traces.
         """
         client = bugtracking.get_client()
-        sentry_items: "Dict[str, str]" = {}
+        bugtrack_items: "Dict[str, str]" = {}
 
         if not client.is_active():
-            return Baggage(sentry_items)
+            return Baggage(bugtrack_items)
 
         options = client.options or {}
 
-        sentry_items["trace_id"] = segment.trace_id
+        bugtrack_items["trace_id"] = segment.trace_id
         if segment._sample_rand is not None:
-            sentry_items["sample_rand"] = f"{segment._sample_rand:.6f}"
+            bugtrack_items["sample_rand"] = f"{segment._sample_rand:.6f}"
 
         if options.get("environment"):
-            sentry_items["environment"] = options["environment"]
+            bugtrack_items["environment"] = options["environment"]
 
         if options.get("release"):
-            sentry_items["release"] = options["release"]
+            bugtrack_items["release"] = options["release"]
 
         if client.parsed_dsn:
-            sentry_items["public_key"] = client.parsed_dsn.public_key
+            bugtrack_items["public_key"] = client.parsed_dsn.public_key
             if client.parsed_dsn.org_id:
-                sentry_items["org_id"] = client.parsed_dsn.org_id
+                bugtrack_items["org_id"] = client.parsed_dsn.org_id
 
         if (
-            segment.get_attributes().get(ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE)
+            segment.get_attributes().get(ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE)
             not in LOW_QUALITY_SEGMENT_SOURCES
         ) and segment.name:
-            sentry_items["transaction"] = segment.name
+            bugtrack_items["transaction"] = segment.name
 
         if segment._sample_rate is not None:
-            sentry_items["sample_rate"] = str(segment._sample_rate)
+            bugtrack_items["sample_rate"] = str(segment._sample_rate)
 
         if segment.sampled is not None:
-            sentry_items["sampled"] = "true" if segment.sampled else "false"
+            bugtrack_items["sampled"] = "true" if segment.sampled else "false"
 
         # There's an existing baggage but it was mutable, which is why we are
         # creating this new baggage.
-        # However, if by chance the user put some sentry items in there, give
+        # However, if by chance the user put some bugtrack items in there, give
         # them precedence.
-        if segment._baggage and segment._baggage.sentry_items:
-            sentry_items.update(segment._baggage.sentry_items)
+        if segment._baggage and segment._baggage.bugtrack_items:
+            bugtrack_items.update(segment._baggage.bugtrack_items)
 
-        return Baggage(sentry_items, mutable=False)
+        return Baggage(bugtrack_items, mutable=False)
 
     def freeze(self) -> None:
         self.mutable = False
@@ -832,7 +832,7 @@ class Baggage:
     def dynamic_sampling_context(self) -> "Dict[str, str]":
         header = {}
 
-        for key, item in self.sentry_items.items():
+        for key, item in self.bugtrack_items.items():
             header[key] = item
 
         return header
@@ -840,9 +840,9 @@ class Baggage:
     def serialize(self, include_third_party: bool = False) -> str:
         items = []
 
-        for key, val in self.sentry_items.items():
+        for key, val in self.bugtrack_items.items():
             with capture_internal_exceptions():
-                item = Baggage.SENTRY_PREFIX + quote(key) + "=" + quote(str(val))
+                item = Baggage.BUGTRACK_PREFIX + quote(key) + "=" + quote(str(val))
                 items.append(item)
 
         if include_third_party and self.third_party_items:
@@ -851,26 +851,26 @@ class Baggage:
         return ",".join(items)
 
     @staticmethod
-    def strip_sentry_baggage(header: str) -> str:
-        """Remove Sentry baggage from the given header.
+    def strip_bugtrack_baggage(header: str) -> str:
+        """Remove AppRadar baggage from the given header.
 
-        Given a Baggage header, return a new Baggage header with all Sentry baggage items removed.
+        Given a Baggage header, return a new Baggage header with all AppRadar baggage items removed.
         """
         return ",".join(
             (
                 item
                 for item in header.split(",")
-                if not Baggage.SENTRY_PREFIX_REGEX.match(item.strip())
+                if not Baggage.BUGTRACK_PREFIX_REGEX.match(item.strip())
             )
         )
 
     def _sample_rand(self) -> "Optional[float]":
-        """Convenience method to get the sample_rand value from the sentry_items.
+        """Convenience method to get the sample_rand value from the bugtrack_items.
 
         We validate the value and parse it as a float before returning it. The value is considered
         valid if it is a float in the range [0, 1).
         """
-        sample_rand = try_convert(float, self.sentry_items.get("sample_rand"))
+        sample_rand = try_convert(float, self.bugtrack_items.get("sample_rand"))
 
         if sample_rand is not None and 0.0 <= sample_rand < 1.0:
             return sample_rand
@@ -887,7 +887,7 @@ def should_propagate_trace(client: "bugtracking.client.BaseClient", url: str) ->
     """
     trace_propagation_targets = client.options["trace_propagation_targets"]
 
-    if is_sentry_url(client, url):
+    if is_bugtrack_url(client, url):
         return False
 
     return match_regex_list(url, trace_propagation_targets, substring_matching=True)
@@ -897,7 +897,7 @@ def propagate_trace_headers(
     client: "bugtracking.client.BaseClient", request: "Any"
 ) -> None:
     """
-    Attach Sentry trace propagation headers (``sentry-trace``/``baggage``) from the
+    Attach AppRadar trace propagation headers (``bugtrack-trace``/``baggage``) from the
     current scope's propagation context to an outgoing request, if the request's
     URL matches the configured ``trace_propagation_targets``.
 
@@ -919,7 +919,7 @@ def propagate_trace_headers(
         )
 
         if key == BAGGAGE_HEADER_NAME:
-            add_sentry_baggage_to_headers(request.headers, value)
+            add_bugtrack_baggage_to_headers(request.headers, value)
         else:
             request.headers[key] = value
 
@@ -953,8 +953,8 @@ def create_span_decorator(
         Decorator to create a span for the given function.
         """
         new_attributes = dict(attributes) if attributes else {}
-        if ATTRIBUTE.SENTRY_OP not in new_attributes:
-            new_attributes[ATTRIBUTE.SENTRY_OP] = OP.FUNCTION
+        if ATTRIBUTE.BUGTRACK_OP not in new_attributes:
+            new_attributes[ATTRIBUTE.BUGTRACK_OP] = OP.FUNCTION
 
         @functools.wraps(f)
         async def async_wrapper(*args: "Any", **kwargs: "Any") -> "Any":
@@ -1060,13 +1060,13 @@ def _get_value(source: "Any", key: str) -> "Optional[Any]":
 def _should_continue_trace(baggage: "Optional[Baggage]") -> bool:
     """
     Check if we should continue the incoming trace according to the strict_trace_continuation spec.
-    https://develop.sentry.dev/sdk/telemetry/traces/#stricttracecontinuation
+    https://appradar.colanapps.in/sdk/telemetry/traces/#stricttracecontinuation
     """
 
     client = bugtracking.get_client()
     parsed_dsn = client.parsed_dsn
     client_org_id = parsed_dsn.org_id if parsed_dsn else None
-    baggage_org_id = baggage.sentry_items.get("org_id") if baggage else None
+    baggage_org_id = baggage.bugtrack_items.get("org_id") if baggage else None
 
     if (
         client_org_id is not None
@@ -1093,22 +1093,22 @@ def _should_continue_trace(baggage: "Optional[Baggage]") -> bool:
     return True
 
 
-def add_sentry_baggage_to_headers(
-    headers: "MutableMapping[str, str]", sentry_baggage: str
+def add_bugtrack_baggage_to_headers(
+    headers: "MutableMapping[str, str]", bugtrack_baggage: str
 ) -> None:
-    """Add the Sentry baggage to the headers.
+    """Add the AppRadar baggage to the headers.
 
-    This function directly mutates the provided headers. The provided sentry_baggage
-    is appended to the existing baggage. If the baggage already contains Sentry items,
+    This function directly mutates the provided headers. The provided bugtrack_baggage
+    is appended to the existing baggage. If the baggage already contains AppRadar items,
     they are stripped out first.
     """
     existing_baggage = headers.get(BAGGAGE_HEADER_NAME, "")
-    stripped_existing_baggage = Baggage.strip_sentry_baggage(existing_baggage)
+    stripped_existing_baggage = Baggage.strip_bugtrack_baggage(existing_baggage)
 
     separator = "," if len(stripped_existing_baggage) > 0 else ""
 
     headers[BAGGAGE_HEADER_NAME] = (
-        stripped_existing_baggage + separator + sentry_baggage
+        stripped_existing_baggage + separator + bugtrack_baggage
     )
 
 
@@ -1152,12 +1152,12 @@ def _make_sampling_decision(
                 "trace_id": propagation_context.trace_id,
                 "span_id": None,
                 "parent_span_id": propagation_context.parent_span_id,
-                "op": attributes.get(ATTRIBUTE.SENTRY_OP),
+                "op": attributes.get(ATTRIBUTE.BUGTRACK_OP),
                 "name": name,
                 "description": name,
                 "start_timestamp": None,
                 "timestamp": None,
-                "source": attributes.get(ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE),
+                "source": attributes.get(ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE),
                 "sampled": None,
                 "data": attributes,
             },
@@ -1284,6 +1284,6 @@ def is_ignored_span(name: str, attributes: "Optional[Attributes]") -> bool:
 from bugtracking.traces import (
     BAGGAGE_HEADER_NAME,
     LOW_QUALITY_SEGMENT_SOURCES,
-    SENTRY_TRACE_HEADER_NAME,
+    BUGTRACK_TRACE_HEADER_NAME,
     Span,
 )

@@ -1,7 +1,7 @@
 import functools
 from inspect import isawaitable
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -28,14 +28,14 @@ except ImportError:
 
 try:
     from strawberry.extensions.tracing import (
-        SentryTracingExtension as StrawberrySentryAsyncExtension,
+        SentryTracingExtension as StrawberryAsyncExtension,
     )
     from strawberry.extensions.tracing import (
-        SentryTracingExtensionSync as StrawberrySentrySyncExtension,
+        SentryTracingExtensionSync as StrawberrySyncExtension,
     )
 except ImportError:
-    StrawberrySentryAsyncExtension = None
-    StrawberrySentrySyncExtension = None
+    StrawberryAsyncExtension = None
+    StrawberrySyncExtension = None
 
 from typing import TYPE_CHECKING
 
@@ -78,7 +78,7 @@ def _patch_schema_init() -> None:
     old_schema_init = Schema.__init__
 
     @functools.wraps(old_schema_init)
-    def _sentry_patched_schema_init(
+    def _bugtrack_patched_schema_init(
         self: "Schema", *args: "Any", **kwargs: "Any"
     ) -> None:
         integration = bugtracking.get_client().get_integration(StrawberryIntegration)
@@ -100,27 +100,27 @@ def _patch_schema_init() -> None:
                 )
                 should_use_async_extension = False
 
-        # remove the built in strawberry sentry extension, if present
+        # remove the built in strawberry bugtrack extension, if present
         extensions = [
             extension
             for extension in extensions
             if extension
-            not in (StrawberrySentryAsyncExtension, StrawberrySentrySyncExtension)
+            not in (StrawberryAsyncExtension, StrawberrySyncExtension)
         ]
 
         # add our extension
         extensions = [
-            SentryAsyncExtension if should_use_async_extension else SentrySyncExtension
+            AsyncExtension if should_use_async_extension else SyncExtension
         ] + extensions
 
         kwargs["extensions"] = extensions
 
         return old_schema_init(self, *args, **kwargs)
 
-    Schema.__init__ = _sentry_patched_schema_init  # type: ignore[method-assign]
+    Schema.__init__ = _bugtrack_patched_schema_init  # type: ignore[method-assign]
 
 
-class SentryAsyncExtension(SchemaExtension):
+class AsyncExtension(SchemaExtension):
     def __init__(
         self: "Any",
         *,
@@ -179,8 +179,8 @@ class SentryAsyncExtension(SchemaExtension):
         graphql_span = bugtracking.start_span(
             name=description,
             attributes={
-                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
-                ATTRIBUTE.SENTRY_OP: op,
+                ATTRIBUTE.BUGTRACK_ORIGIN: StrawberryIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: op,
                 ATTRIBUTE.GRAPHQL_OPERATION_TYPE: operation_type,
                 **additional_attributes,
             },
@@ -191,9 +191,9 @@ class SentryAsyncExtension(SchemaExtension):
         if self.execution_context.operation_name:
             segment = graphql_span._segment
             segment.set_attribute(
-                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE, SegmentNameSource.COMPONENT
+                ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE, SegmentNameSource.COMPONENT
             )
-            segment.set_attribute(ATTRIBUTE.SENTRY_OP, op)
+            segment.set_attribute(ATTRIBUTE.BUGTRACK_OP, op)
             segment.name = self.execution_context.operation_name
 
         graphql_span.end()
@@ -206,8 +206,8 @@ class SentryAsyncExtension(SchemaExtension):
         validation_span = bugtracking.start_span(
             name="validation",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GRAPHQL_VALIDATE,
-                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GRAPHQL_VALIDATE,
+                ATTRIBUTE.BUGTRACK_ORIGIN: StrawberryIntegration.origin,
             },
         )
 
@@ -225,8 +225,8 @@ class SentryAsyncExtension(SchemaExtension):
         parsing_span = bugtracking.start_span(
             name="parsing",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GRAPHQL_PARSE,
-                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GRAPHQL_PARSE,
+                ATTRIBUTE.BUGTRACK_ORIGIN: StrawberryIntegration.origin,
             },
         )
 
@@ -277,14 +277,14 @@ class SentryAsyncExtension(SchemaExtension):
         with bugtracking.start_span(
             name=f"resolving {field_path}",
             attributes={
-                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
-                ATTRIBUTE.SENTRY_OP: OP.GRAPHQL_RESOLVE,
+                ATTRIBUTE.BUGTRACK_ORIGIN: StrawberryIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GRAPHQL_RESOLVE,
             },
         ):
             return await self._resolve(_next, root, info, *args, **kwargs)
 
 
-class SentrySyncExtension(SentryAsyncExtension):
+class SyncExtension(AsyncExtension):
     def resolve(
         self,
         _next: "Callable[[Any, Any, Any, Any], Any]",
@@ -304,8 +304,8 @@ class SentrySyncExtension(SentryAsyncExtension):
         with bugtracking.start_span(
             name=f"resolving {field_path}",
             attributes={
-                ATTRIBUTE.SENTRY_ORIGIN: StrawberryIntegration.origin,
-                ATTRIBUTE.SENTRY_OP: OP.GRAPHQL_RESOLVE,
+                ATTRIBUTE.BUGTRACK_ORIGIN: StrawberryIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GRAPHQL_RESOLVE,
             },
         ):
             return _next(root, info, *args, **kwargs)
@@ -315,20 +315,20 @@ def _patch_views() -> None:
     old_async_view_handle_errors = async_base_view.AsyncBaseHTTPView._handle_errors
     old_sync_view_handle_errors = sync_base_view.SyncBaseHTTPView._handle_errors
 
-    def _sentry_patched_async_view_handle_errors(
+    def _bugtrack_patched_async_view_handle_errors(
         self: "Any", errors: "List[GraphQLError]", response_data: "GraphQLHTTPResponse"
     ) -> None:
         old_async_view_handle_errors(self, errors, response_data)
-        _sentry_patched_handle_errors(self, errors, response_data)
+        _bugtrack_patched_handle_errors(self, errors, response_data)
 
-    def _sentry_patched_sync_view_handle_errors(
+    def _bugtrack_patched_sync_view_handle_errors(
         self: "Any", errors: "List[GraphQLError]", response_data: "GraphQLHTTPResponse"
     ) -> None:
         old_sync_view_handle_errors(self, errors, response_data)
-        _sentry_patched_handle_errors(self, errors, response_data)
+        _bugtrack_patched_handle_errors(self, errors, response_data)
 
     @ensure_integration_enabled(StrawberryIntegration)
-    def _sentry_patched_handle_errors(
+    def _bugtrack_patched_handle_errors(
         self: "Any", errors: "List[GraphQLError]", response_data: "GraphQLHTTPResponse"
     ) -> None:
         if not errors:
@@ -350,10 +350,10 @@ def _patch_views() -> None:
                 bugtracking.capture_event(event, hint=hint)
 
     async_base_view.AsyncBaseHTTPView._handle_errors = (  # type: ignore[method-assign]
-        _sentry_patched_async_view_handle_errors
+        _bugtrack_patched_async_view_handle_errors
     )
     sync_base_view.SyncBaseHTTPView._handle_errors = (  # type: ignore[method-assign]
-        _sentry_patched_sync_view_handle_errors
+        _bugtrack_patched_sync_view_handle_errors
     )
 
 
@@ -412,9 +412,9 @@ def _make_response_event_processor(
 
 
 def _guess_if_using_async(extensions: "List[SchemaExtension]") -> "Optional[bool]":
-    if StrawberrySentryAsyncExtension in extensions:
+    if StrawberryAsyncExtension in extensions:
         return True
-    elif StrawberrySentrySyncExtension in extensions:
+    elif StrawberrySyncExtension in extensions:
         return False
 
     return None

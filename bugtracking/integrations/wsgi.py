@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from functools import partial
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking._werkzeug import _get_headers, get_host
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 
 
 _wsgi_middleware_applied: "ContextVar[bool]" = ContextVar(
-    "sentry_wsgi_middleware_applied"
+    "bugtrack_wsgi_middleware_applied"
 )
 _DEFAULT_TRANSACTION_NAME = "generic WSGI request"
 
@@ -86,7 +86,7 @@ def get_request_url(
     )
 
 
-class SentryWsgiMiddleware:
+class WsgiMiddleware:
     __slots__ = (
         "app",
         "use_x_forwarded_for",
@@ -128,7 +128,7 @@ class SentryWsgiMiddleware:
                         )
 
                     scope.set_attribute(
-                        ATTRIBUTE.SENTRY_IS_LOCALHOST,
+                        ATTRIBUTE.BUGTRACK_IS_LOCALHOST,
                         _is_localhost(
                             client_ip=get_client_ip(environ),
                             url_host=environ.get("SERVER_NAME")
@@ -168,9 +168,9 @@ class SentryWsgiMiddleware:
                             name=_DEFAULT_TRANSACTION_NAME,
                             attributes={
                                 **request_attributes,
-                                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.ROUTE,
-                                ATTRIBUTE.SENTRY_ORIGIN: self.span_origin,
-                                ATTRIBUTE.SENTRY_OP: OP.HTTP_SERVER,
+                                ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.ROUTE,
+                                ATTRIBUTE.BUGTRACK_ORIGIN: self.span_origin,
+                                ATTRIBUTE.BUGTRACK_OP: OP.HTTP_SERVER,
                             },
                             parent_span=None,
                         )
@@ -180,7 +180,7 @@ class SentryWsgiMiddleware:
                         try:
                             response = self.app(
                                 environ,
-                                partial(_sentry_start_response, start_response, span),
+                                partial(_bugtrack_start_response, start_response, span),
                             )
                         except BaseException:
                             reraise(*_capture_exception())
@@ -213,7 +213,7 @@ class SentryWsgiMiddleware:
         return _ScopedResponse(scope, response)
 
 
-def _sentry_start_response(  # type: ignore[type-var]
+def _bugtrack_start_response(  # type: ignore[type-var]
     old_start_response: "StartResponse",
     span: "Optional[Union[Span]]",
     status: str,
@@ -274,7 +274,7 @@ def get_client_ip(environ: "Dict[str, str]") -> "Optional[Any]":
 
 def _capture_exception() -> "ExcInfo":
     """
-    Captures the current exception and sends it to Sentry.
+    Captures the current exception and sends it to AppRadar.
     Returns the ExcInfo tuple to it can be reraised afterwards.
     """
     exc_info = sys.exc_info()

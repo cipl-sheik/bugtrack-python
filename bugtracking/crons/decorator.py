@@ -128,7 +128,7 @@ class monitor:
             with self:
                 return await fn(*args, **kwargs)
 
-        inner._sentry_monitored = True  # type: ignore[attr-defined]
+        inner._bugtrack_monitored = True  # type: ignore[attr-defined]
         return inner
 
     def _sync_wrapper(self, fn: "Callable[P, R]") -> "Callable[P, R]":
@@ -137,5 +137,5 @@ class monitor:
             with self:
                 return fn(*args, **kwargs)
 
-        inner._sentry_monitored = True  # type: ignore[attr-defined]
+        inner._bugtrack_monitored = True  # type: ignore[attr-defined]
         return inner

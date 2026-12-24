@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from functools import wraps
 from typing import TYPE_CHECKING, cast
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.ai.utils import (
@@ -283,7 +283,7 @@ class AnthropicIntegration(Integration):
         if isinstance(Stream.__dict__.get("_iterator"), cached_property):
             _original_stream_iterator = Stream._iterator.func  # type: ignore[attr-defined]
 
-            def _sentry_patched_stream_iterator(self: "Stream[Any]") -> "Any":
+            def _bugtrack_patched_stream_iterator(self: "Stream[Any]") -> "Any":
                 iterator = _original_stream_iterator(self)
                 if not hasattr(self, "_span"):
                     return iterator
@@ -291,14 +291,14 @@ class AnthropicIntegration(Integration):
                     cast("_PatchedRawMessageStream", self), iterator
                 )
 
-            patched = cached_property(_sentry_patched_stream_iterator)
+            patched = cached_property(_bugtrack_patched_stream_iterator)
             patched.__set_name__(Stream, "_iterator")
             Stream._iterator = patched  # type: ignore[assignment,method-assign]
 
         if isinstance(AsyncStream.__dict__.get("_iterator"), cached_property):
             _original_async_stream_iterator = AsyncStream._iterator.func  # type: ignore[attr-defined]
 
-            def _sentry_patched_async_stream_iterator(
+            def _bugtrack_patched_async_stream_iterator(
                 self: "AsyncStream[Any]",
             ) -> "Any":
                 iterator = _original_async_stream_iterator(self)
@@ -308,7 +308,7 @@ class AnthropicIntegration(Integration):
                     cast("_PatchedRawAsyncMessageStream", self), iterator
                 )
 
-            patched = cached_property(_sentry_patched_async_stream_iterator)
+            patched = cached_property(_bugtrack_patched_async_stream_iterator)
             patched.__set_name__(AsyncStream, "_iterator")
             AsyncStream._iterator = patched  # type: ignore[assignment,method-assign]
 
@@ -779,7 +779,7 @@ def _set_output_data(
         )
 
 
-def _sentry_patched_create_sync(f: "Any", *args: "Any", **kwargs: "Any") -> "Any":
+def _bugtrack_patched_create_sync(f: "Any", *args: "Any", **kwargs: "Any") -> "Any":
     """
     Creates and manages an AI Client Span for both non-streaming and streaming calls.
     """
@@ -803,8 +803,8 @@ def _sentry_patched_create_sync(f: "Any", *args: "Any", **kwargs: "Any") -> "Any
     span = bugtracking.start_span(
         name=f"chat {model}".strip(),
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-            ATTRIBUTE.SENTRY_ORIGIN: AnthropicIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: AnthropicIntegration.origin,
         },
     )
 
@@ -878,7 +878,7 @@ def _sentry_patched_create_sync(f: "Any", *args: "Any", **kwargs: "Any") -> "Any
     return result
 
 
-async def _sentry_patched_create_async(
+async def _bugtrack_patched_create_async(
     f: "Any", *args: "Any", **kwargs: "Any"
 ) -> "Any":
     """
@@ -904,8 +904,8 @@ async def _sentry_patched_create_async(
     span = bugtracking.start_span(
         name=f"chat {model}".strip(),
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-            ATTRIBUTE.SENTRY_ORIGIN: AnthropicIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: AnthropicIntegration.origin,
         },
     )
 
@@ -981,13 +981,13 @@ async def _sentry_patched_create_async(
 
 def _wrap_message_create(f: "Any") -> "Any":
     @wraps(f)
-    def _sentry_wrapped_create_sync(*args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_wrapped_create_sync(*args: "Any", **kwargs: "Any") -> "Any":
         integration = bugtracking.get_client().get_integration(AnthropicIntegration)
         kwargs["integration"] = integration
 
-        return _sentry_patched_create_sync(f, *args, **kwargs)
+        return _bugtrack_patched_create_sync(f, *args, **kwargs)
 
-    return _sentry_wrapped_create_sync
+    return _bugtrack_wrapped_create_sync
 
 
 def _initialize_data_accumulation_state(
@@ -1078,13 +1078,13 @@ def _wrap_close(
 
 def _wrap_message_create_async(f: "Any") -> "Any":
     @wraps(f)
-    async def _sentry_wrapped_create_async(*args: "Any", **kwargs: "Any") -> "Any":
+    async def _bugtrack_wrapped_create_async(*args: "Any", **kwargs: "Any") -> "Any":
         integration = bugtracking.get_client().get_integration(AnthropicIntegration)
         kwargs["integration"] = integration
 
-        return await _sentry_patched_create_async(f, *args, **kwargs)
+        return await _bugtrack_patched_create_async(f, *args, **kwargs)
 
-    return _sentry_wrapped_create_async
+    return _bugtrack_wrapped_create_async
 
 
 def _wrap_async_close(
@@ -1108,7 +1108,7 @@ def _wrap_message_stream(f: "Any") -> "Any":
     """
 
     @wraps(f)
-    def _sentry_patched_stream(*args: "Any", **kwargs: "Any") -> "MessageStreamManager":
+    def _bugtrack_patched_stream(*args: "Any", **kwargs: "Any") -> "MessageStreamManager":
         if bugtracking.get_current_scope()._agent_framework_chat_generation_entered:
             return f(*args, **kwargs)
 
@@ -1125,7 +1125,7 @@ def _wrap_message_stream(f: "Any") -> "Any":
 
         return stream_manager
 
-    return _sentry_patched_stream
+    return _bugtrack_patched_stream
 
 
 def _wrap_message_stream_manager_enter(f: "Any") -> "Any":
@@ -1134,7 +1134,7 @@ def _wrap_message_stream_manager_enter(f: "Any") -> "Any":
     """
 
     @wraps(f)
-    def _sentry_patched_enter(self: "MessageStreamManager") -> "MessageStream":
+    def _bugtrack_patched_enter(self: "MessageStreamManager") -> "MessageStream":
         if not hasattr(self, "_max_tokens"):
             return f(self)
 
@@ -1159,8 +1159,8 @@ def _wrap_message_stream_manager_enter(f: "Any") -> "Any":
             if patched_self._model is None
             else f"chat {patched_self._model}".strip(),
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-                ATTRIBUTE.SENTRY_ORIGIN: AnthropicIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: AnthropicIntegration.origin,
                 ATTRIBUTE.GEN_AI_RESPONSE_STREAMING: True,
             },
         )
@@ -1198,7 +1198,7 @@ def _wrap_message_stream_manager_enter(f: "Any") -> "Any":
 
         return stream
 
-    return _sentry_patched_enter
+    return _bugtrack_patched_enter
 
 
 def _wrap_async_message_stream(f: "Any") -> "Any":
@@ -1208,7 +1208,7 @@ def _wrap_async_message_stream(f: "Any") -> "Any":
     """
 
     @wraps(f)
-    def _sentry_patched_stream(
+    def _bugtrack_patched_stream(
         *args: "Any", **kwargs: "Any"
     ) -> "AsyncMessageStreamManager":
         if bugtracking.get_current_scope()._agent_framework_chat_generation_entered:
@@ -1227,7 +1227,7 @@ def _wrap_async_message_stream(f: "Any") -> "Any":
 
         return stream_manager
 
-    return _sentry_patched_stream
+    return _bugtrack_patched_stream
 
 
 def _wrap_async_message_stream_manager_aenter(f: "Any") -> "Any":
@@ -1236,7 +1236,7 @@ def _wrap_async_message_stream_manager_aenter(f: "Any") -> "Any":
     """
 
     @wraps(f)
-    async def _sentry_patched_aenter(
+    async def _bugtrack_patched_aenter(
         self: "AsyncMessageStreamManager",
     ) -> "AsyncMessageStream":
         if not hasattr(self, "_max_tokens"):
@@ -1263,8 +1263,8 @@ def _wrap_async_message_stream_manager_aenter(f: "Any") -> "Any":
             if patched_self._model is None
             else f"chat {patched_self._model}".strip(),
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-                ATTRIBUTE.SENTRY_ORIGIN: AnthropicIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: AnthropicIntegration.origin,
                 ATTRIBUTE.GEN_AI_RESPONSE_STREAMING: True,
             },
         )
@@ -1302,7 +1302,7 @@ def _wrap_async_message_stream_manager_aenter(f: "Any") -> "Any":
 
         return stream
 
-    return _sentry_patched_aenter
+    return _bugtrack_patched_aenter
 
 
 def _is_given(obj: "Any") -> bool:

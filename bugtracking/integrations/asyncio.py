@@ -2,7 +2,7 @@ import functools
 import sys
 from contextlib import nullcontext
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -61,7 +61,7 @@ def patch_loop_close() -> None:
         # No running loop → cannot patch now
         return
 
-    if getattr(loop, "_sentry_flush_patched", False):
+    if getattr(loop, "_bugtrack_flush_patched", False):
         return
 
     async def _flush() -> None:
@@ -84,13 +84,13 @@ def patch_loop_close() -> None:
             loop.run_until_complete(_flush())
         except Exception:
             logger.debug(
-                "Could not flush Sentry events during loop close", exc_info=True
+                "Could not flush AppRadar events during loop close", exc_info=True
             )
         finally:
             orig_close()
 
     loop.close = _patched_close  # type: ignore
-    loop._sentry_flush_patched = True  # type: ignore
+    loop._bugtrack_flush_patched = True  # type: ignore
 
 
 def _get_eager_task_constructor(task_factory: "Any") -> "Optional[Callable[..., Any]]":
@@ -156,7 +156,7 @@ def patch_asyncio() -> None:
         orig_task_factory = loop.get_task_factory()
 
         # Check if already patched
-        if getattr(orig_task_factory, "_is_sentry_task_factory", False):
+        if getattr(orig_task_factory, "_is_bugtrack_task_factory", False):
             return
 
         inner_task_factory: "Any" = orig_task_factory
@@ -177,19 +177,19 @@ def patch_asyncio() -> None:
 
             inner_task_factory = _task_factory_from_constructor
 
-        def _sentry_task_factory(
+        def _bugtrack_task_factory(
             loop: "asyncio.AbstractEventLoop",
             coro: "Coroutine[Any, Any, Any]",
             **kwargs: "Any",
         ) -> "asyncio.Future[Any]":
-            # Check if this is an internal Sentry task
+            # Check if this is an internal AppRadar task
             if is_internal_task():
                 return _create_task_with_factory(
                     inner_task_factory, loop, coro, **kwargs
                 )
 
             @_wrap_coroutine(coro)
-            async def _task_with_sentry_span_creation() -> "Any":
+            async def _task_with_bugtrack_span_creation() -> "Any":
                 result = None
                 client = bugtracking.get_client()
                 integration = client.get_integration(AsyncioIntegration)
@@ -201,8 +201,8 @@ def patch_asyncio() -> None:
                         span_ctx = bugtracking.start_span(
                             name=get_name(coro),
                             attributes={
-                                ATTRIBUTE.SENTRY_OP: OP.FUNCTION,
-                                ATTRIBUTE.SENTRY_ORIGIN: AsyncioIntegration.origin,
+                                ATTRIBUTE.BUGTRACK_OP: OP.FUNCTION,
+                                ATTRIBUTE.BUGTRACK_ORIGIN: AsyncioIntegration.origin,
                             },
                         )
 
@@ -217,7 +217,7 @@ def patch_asyncio() -> None:
                 return result
 
             task = _create_task_with_factory(
-                inner_task_factory, loop, _task_with_sentry_span_creation(), **kwargs
+                inner_task_factory, loop, _task_with_bugtrack_span_creation(), **kwargs
             )
 
             # Unless the caller named the task, name it after the original
@@ -225,41 +225,41 @@ def patch_asyncio() -> None:
             # task factory and doesn't set it on the task afterwards.
             if kwargs.get("name") is None:
                 try:
-                    task.set_name(f"{get_name(coro)} (Sentry-wrapped)")
+                    task.set_name(f"{get_name(coro)} (AppRadar-wrapped)")
                 except AttributeError:
                     # set_name might not be available in all Python versions
                     pass
 
             return task
 
-        task_factory: "Any" = _sentry_task_factory
+        task_factory: "Any" = _bugtrack_task_factory
 
         if eager_task_constructor is not None:
             # Wrapping an eager task factory in a plain function hides that it
             # is eager. Install a factory that is itself recognizable as eager
             # and do the wrapping in its task constructor instead.
-            def _sentry_task_constructor(
+            def _bugtrack_task_constructor(
                 coro: "Coroutine[Any, Any, Any]",
                 *,
                 loop: "asyncio.AbstractEventLoop",
                 **kwargs: "Any",
             ) -> "asyncio.Future[Any]":
-                return _sentry_task_factory(loop, coro, **kwargs)
+                return _bugtrack_task_factory(loop, coro, **kwargs)
 
             task_factory = asyncio.create_eager_task_factory(  # type: ignore[attr-defined]
-                _sentry_task_constructor
+                _bugtrack_task_constructor
             )
 
-        task_factory._is_sentry_task_factory = True
+        task_factory._is_bugtrack_task_factory = True
         loop.set_task_factory(task_factory)
 
     except RuntimeError:
         # When there is no running loop, we have nothing to patch.
         logger.warning(
-            "There is no running asyncio loop so there is nothing Sentry can patch. "
+            "There is no running asyncio loop so there is nothing AppRadar can patch. "
             "Please make sure you call bugtracking.init() within a running "
             "asyncio loop for the AsyncioIntegration to work. "
-            "See https://docs.sentry.io/platforms/python/integrations/asyncio/"
+            "See the AppRadar Python package docs"
         )
 
 
@@ -296,7 +296,7 @@ def enable_asyncio_integration(*args: "Any", **kwargs: "Any") -> None:
     """
     Enable AsyncioIntegration with the provided options.
 
-    This is useful in scenarios where Sentry needs to be initialized before
+    This is useful in scenarios where AppRadar needs to be initialized before
     an event loop is set up, but you still want to instrument asyncio once there
     is an event loop. In that case, you can bugtracking.init() early on without
     the AsyncioIntegration and then, once the event loop has been set up,

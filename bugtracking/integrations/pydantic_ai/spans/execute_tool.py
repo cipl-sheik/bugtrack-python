@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -34,8 +34,8 @@ def execute_tool_span(
     span = bugtracking.start_span(
         name=f"execute_tool {tool_name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.GEN_AI_EXECUTE_TOOL,
-            ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+            ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_EXECUTE_TOOL,
+            ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
             ATTRIBUTE.GEN_AI_OPERATION_NAME: "execute_tool",
             ATTRIBUTE.GEN_AI_TOOL_NAME: tool_name,
         },

@@ -163,7 +163,7 @@ class BaseClient:
     """
     .. versionadded:: 2.0.0
 
-    The basic definition of a client that is used for sending data to Sentry.
+    The basic definition of a client that is used for sending data to AppRadar.
     """
 
     spotlight: "Optional[SpotlightClient]" = None
@@ -199,7 +199,7 @@ class BaseClient:
         """
         .. versionadded:: 2.0.0
 
-        Returns whether the client is active (able to send data to Sentry)
+        Returns whether the client is active (able to send data to AppRadar)
         """
         return False
 
@@ -254,7 +254,7 @@ class NonRecordingClient(BaseClient):
     """
     .. versionadded:: 2.0.0
 
-    A client that does not send any events to Sentry. This is used as a fallback when the Sentry SDK is not yet initialized.
+    A client that does not send any events to AppRadar. This is used as a fallback when the AppRadar SDK is not yet initialized.
     """
 
     pass
@@ -263,7 +263,7 @@ class NonRecordingClient(BaseClient):
 class _Client(BaseClient):
     """
     The client is internally responsible for capturing the events and
-    forwarding them to sentry through the configured transport.  It takes
+    forwarding them to bugtrack through the configured transport.  It takes
     the client options as keyword arguments and optionally the DSN as first
     argument.
 
@@ -457,7 +457,7 @@ class _Client(BaseClient):
         """
         .. versionadded:: 2.0.0
 
-        Returns whether the client is active (able to send data to Sentry)
+        Returns whether the client is active (able to send data to AppRadar)
         """
         return True
 
@@ -725,7 +725,7 @@ class _Client(BaseClient):
     ) -> "Optional[str]":
         """Captures an event.
 
-        :param event: A ready-made event that can be directly sent to Sentry.
+        :param event: A ready-made event that can be directly sent to AppRadar.
 
         :param hint: Contains metadata about the event that can be read from `before_send`, such as the original exception object or a HTTP request object.
 

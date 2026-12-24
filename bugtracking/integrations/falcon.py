@@ -1,11 +1,11 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
 from bugtracking.integrations._wsgi_common import RequestExtractor
-from bugtracking.integrations.wsgi import SentryWsgiMiddleware
+from bugtracking.integrations.wsgi import WsgiMiddleware
 from bugtracking.traces import SegmentNameSource
 from bugtracking.utils import (
     capture_internal_exceptions,
@@ -46,7 +46,7 @@ class FalconRequestExtractor(RequestExtractor):
 
     def raw_data(self) -> "Optional[str]":
         # As request data can only be read once we won't make this available
-        # to Sentry. Just send back a dummy string in case there was a
+        # to AppRadar. Just send back a dummy string in case there was a
         # content length.
         # TODO(jmagnusson): Figure out if there's a way to support this
         content_length = self.content_length()
@@ -73,8 +73,8 @@ class FalconRequestExtractor(RequestExtractor):
         return None
 
 
-class SentryFalconMiddleware:
-    """Captures exceptions in Falcon requests and send to Sentry"""
+class FalconMiddleware:
+    """Captures exceptions in Falcon requests and send to AppRadar"""
 
     def process_request(
         self, req: "Any", resp: "Any", *args: "Any", **kwargs: "Any"
@@ -121,28 +121,28 @@ class FalconIntegration(Integration):
 def _patch_wsgi_app() -> None:
     original_wsgi_app = App.__call__
 
-    def sentry_patched_wsgi_app(
+    def bugtrack_patched_wsgi_app(
         self: "falcon.API", env: "Any", start_response: "Any"
     ) -> "Any":
         integration = bugtracking.get_client().get_integration(FalconIntegration)
         if integration is None:
             return original_wsgi_app(self, env, start_response)
 
-        sentry_wrapped = SentryWsgiMiddleware(
+        bugtrack_wrapped = WsgiMiddleware(
             lambda envi, start_resp: original_wsgi_app(self, envi, start_resp),
             span_origin=FalconIntegration.origin,
         )
 
-        return sentry_wrapped(env, start_response)
+        return bugtrack_wrapped(env, start_response)
 
-    App.__call__ = sentry_patched_wsgi_app
+    App.__call__ = bugtrack_patched_wsgi_app
 
 
 def _patch_handle_exception() -> None:
     original_handle_exception = App._handle_exception
 
     @ensure_integration_enabled(FalconIntegration, original_handle_exception)
-    def sentry_patched_handle_exception(self: "falcon.API", *args: "Any") -> "Any":
+    def bugtrack_patched_handle_exception(self: "falcon.API", *args: "Any") -> "Any":
         # NOTE(jmagnusson): falcon 2.0 changed falcon.API._handle_exception
         # method signature from `(ex, req, resp, params)` to
         # `(req, resp, ex, params)`
@@ -170,13 +170,13 @@ def _patch_handle_exception() -> None:
 
         return was_handled
 
-    App._handle_exception = sentry_patched_handle_exception
+    App._handle_exception = bugtrack_patched_handle_exception
 
 
 def _patch_prepare_middleware() -> None:
     original_prepare_middleware = app_helpers.prepare_middleware
 
-    def sentry_patched_prepare_middleware(
+    def bugtrack_patched_prepare_middleware(
         middleware: "Any" = None,
         independent_middleware: "Any" = False,
         asgi: bool = False,
@@ -187,11 +187,11 @@ def _patch_prepare_middleware() -> None:
 
         integration = bugtracking.get_client().get_integration(FalconIntegration)
         if integration is not None:
-            middleware = [SentryFalconMiddleware()] + (middleware or [])
+            middleware = [FalconMiddleware()] + (middleware or [])
 
         return original_prepare_middleware(middleware, independent_middleware, asgi)
 
-    app_helpers.prepare_middleware = sentry_patched_prepare_middleware
+    app_helpers.prepare_middleware = bugtrack_patched_prepare_middleware
 
 
 def _exception_leads_to_http_5xx(ex: Exception, response: "falcon.Response") -> bool:

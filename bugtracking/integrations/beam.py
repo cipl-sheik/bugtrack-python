@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 WRAPPED_FUNC = "_wrapped_{}_"
 INSPECT_FUNC = "_inspect_{}"  # Required format per apache_beam/transforms/core.py
-USED_FUNC = "_sentry_used_"
+USED_FUNC = "_bugtrack_used_"
 
 
 class BeamIntegration(Integration):
@@ -52,11 +52,11 @@ class BeamIntegration(Integration):
 
         old_init = ParDo.__init__
 
-        def sentry_init_pardo(
+        def bugtrack_init_pardo(
             self: "ParDo", fn: "Any", *args: "Any", **kwargs: "Any"
         ) -> "Any":
             # Do not monkey patch init twice
-            if not getattr(self, "_sentry_is_patched", False):
+            if not getattr(self, "_bugtrack_is_patched", False):
                 for func_name in function_patches:
                     if not hasattr(fn, func_name):
                         continue
@@ -74,10 +74,10 @@ class BeamIntegration(Integration):
                         setattr(fn, wrapped_func, process_func)
                         setattr(fn, func_name, _wrap_task_call(process_func))
 
-                self._sentry_is_patched = True
+                self._bugtrack_is_patched = True
             old_init(self, fn, *args, **kwargs)
 
-        ParDo.__init__ = sentry_init_pardo
+        ParDo.__init__ = bugtrack_init_pardo
 
 
 def _wrap_inspect_call(cls: "Any", func_name: "Any") -> "Any":
@@ -134,7 +134,7 @@ def _wrap_task_call(func: "F") -> "F":
 @ensure_integration_enabled(BeamIntegration)
 def _capture_exception(exc_info: "ExcInfo") -> None:
     """
-    Send Beam exception to Sentry.
+    Send Beam exception to AppRadar.
     """
     event, hint = event_from_exception(
         exc_info,

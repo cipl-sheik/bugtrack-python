@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
@@ -8,7 +8,7 @@ from bugtracking.integrations._wsgi_common import (
     DEFAULT_HTTP_METHODS_TO_CAPTURE,
     RequestExtractor,
 )
-from bugtracking.integrations.wsgi import SentryWsgiMiddleware
+from bugtracking.integrations.wsgi import WsgiMiddleware
 from bugtracking.traces import SegmentNameSource
 from bugtracking.utils import (
     capture_internal_exceptions,
@@ -66,7 +66,7 @@ class FlaskIntegration(Integration):
 
             if Flask == Quart:
                 # This is Quart masquerading as Flask, don't enable the Flask
-                # integration. See https://github.com/getsentry/sentry-python/issues/2709
+                # integration. See https://github.com/cipl-sheik/bugtrack-python/issues/2709
                 raise DidNotEnable(
                     "This is not a Flask app but rather Quart pretending to be Flask"
                 )
@@ -76,20 +76,20 @@ class FlaskIntegration(Integration):
         version = package_version("flask")
         _check_minimum_version(FlaskIntegration, version)
 
-        before_render_template.connect(_add_sentry_trace)
+        before_render_template.connect(_add_bugtrack_trace)
         request_started.connect(_request_started)
         got_request_exception.connect(_capture_exception)
 
         old_app = Flask.__call__
 
-        def sentry_patched_wsgi_app(
+        def bugtrack_patched_wsgi_app(
             self: "Any", environ: "Dict[str, str]", start_response: "Callable[..., Any]"
         ) -> "_ScopedResponse":
             integration = bugtracking.get_client().get_integration(FlaskIntegration)
             if integration is None:
                 return old_app(self, environ, start_response)
 
-            middleware = SentryWsgiMiddleware(
+            middleware = WsgiMiddleware(
                 lambda *a, **kw: old_app(self, *a, **kw),
                 span_origin=FlaskIntegration.origin,
                 http_methods_to_capture=(
@@ -100,19 +100,19 @@ class FlaskIntegration(Integration):
             )
             return middleware(environ, start_response)
 
-        Flask.__call__ = sentry_patched_wsgi_app
+        Flask.__call__ = bugtrack_patched_wsgi_app
 
 
-def _add_sentry_trace(
+def _add_bugtrack_trace(
     sender: "Flask", template: "Any", context: "Dict[str, Any]", **extra: "Any"
 ) -> None:
-    if "sentry_trace" in context:
+    if "bugtrack_trace" in context:
         return
 
     scope = bugtracking.get_current_scope()
     trace_meta = Markup(scope.trace_propagation_meta())
-    context["sentry_trace"] = trace_meta  # for backwards compatibility
-    context["sentry_trace_meta"] = trace_meta
+    context["bugtrack_trace"] = trace_meta  # for backwards compatibility
+    context["bugtrack_trace_meta"] = trace_meta
 
 
 def _request_started(app: "Flask", **kwargs: "Any") -> None:

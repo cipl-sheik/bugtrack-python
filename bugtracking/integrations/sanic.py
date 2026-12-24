@@ -4,7 +4,7 @@ from inspect import isawaitable
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -95,7 +95,7 @@ class SanicRequestExtractor(RequestExtractor):
 
 def _setup_sanic() -> None:
     Sanic._startup = _startup
-    ErrorHandler.lookup = _sentry_error_handler_lookup
+    ErrorHandler.lookup = _bugtrack_error_handler_lookup
 
 
 async def _startup(self: "Sanic") -> None:
@@ -118,18 +118,18 @@ async def _startup(self: "Sanic") -> None:
 
 
 async def _context_enter(request: "Request") -> None:
-    request.ctx._sentry_do_integration = (
+    request.ctx._bugtrack_do_integration = (
         bugtracking.get_client().get_integration(SanicIntegration) is not None
     )
 
-    if not request.ctx._sentry_do_integration:
+    if not request.ctx._bugtrack_do_integration:
         return
 
     client = bugtracking.get_client()
 
     weak_request = weakref.ref(request)
-    request.ctx._sentry_scope = bugtracking.isolation_scope()
-    scope = request.ctx._sentry_scope.__enter__()
+    request.ctx._bugtrack_scope = bugtracking.isolation_scope()
+    scope = request.ctx._bugtrack_scope.__enter__()
     scope.clear_breadcrumbs()
     scope.add_event_processor(_make_request_processor(weak_request))
 
@@ -137,7 +137,7 @@ async def _context_enter(request: "Request") -> None:
     scope.set_custom_sampling_context({"sanic_request": request})
 
     scope.set_attribute(
-        ATTRIBUTE.SENTRY_IS_LOCALHOST,
+        ATTRIBUTE.BUGTRACK_IS_LOCALHOST,
         _is_localhost(
             client_ip=request.remote_addr or None,
             url_host=urlsplit(request.url).hostname,
@@ -163,20 +163,20 @@ async def _context_enter(request: "Request") -> None:
         name=request.path,
         attributes={
             **request_attributes,
-            ATTRIBUTE.SENTRY_OP: OP.HTTP_SERVER,
-            ATTRIBUTE.SENTRY_ORIGIN: SanicIntegration.origin,
-            ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.URL.value,
+            ATTRIBUTE.BUGTRACK_OP: OP.HTTP_SERVER,
+            ATTRIBUTE.BUGTRACK_ORIGIN: SanicIntegration.origin,
+            ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.URL.value,
         },
         parent_span=None,
     )
-    request.ctx._sentry_root_span = span
+    request.ctx._bugtrack_root_span = span
 
 
 async def _context_exit(
     request: "Request", response: "Optional[BaseHTTPResponse]" = None
 ) -> None:
     with capture_internal_exceptions():
-        if not request.ctx._sentry_do_integration:
+        if not request.ctx._bugtrack_do_integration:
             return
 
         response_status = None if response is None else response.status
@@ -184,7 +184,7 @@ async def _context_exit(
         # This capture_internal_exceptions block has been intentionally nested here, so that in case an exception
         # happens while trying to end the transaction, we still attempt to exit the scope.
         with capture_internal_exceptions():
-            span = request.ctx._sentry_root_span
+            span = request.ctx._bugtrack_root_span
 
             if response_status is not None:
                 span.set_attribute(ATTRIBUTE.HTTP_RESPONSE_STATUS_CODE, response_status)
@@ -192,18 +192,18 @@ async def _context_exit(
 
             span.end()
 
-        request.ctx._sentry_scope.__exit__(None, None, None)
+        request.ctx._bugtrack_scope.__exit__(None, None, None)
 
 
 async def _set_transaction(request: "Request", route: "Route", **_: "Any") -> None:
-    if request.ctx._sentry_do_integration:
+    if request.ctx._bugtrack_do_integration:
         with capture_internal_exceptions():
             scope = bugtracking.get_current_scope()
             route_name = route.name.replace(request.app.name, "").strip(".")
             scope.set_transaction_name(route_name, source=SegmentNameSource.COMPONENT)
 
 
-def _sentry_error_handler_lookup(
+def _bugtrack_error_handler_lookup(
     self: "Any", exception: Exception, *args: "Any", **kwargs: "Any"
 ) -> "Optional[object]":
     _capture_exception(exception)
@@ -215,7 +215,7 @@ def _sentry_error_handler_lookup(
     if bugtracking.get_client().get_integration(SanicIntegration) is None:
         return old_error_handler
 
-    async def sentry_wrapped_error_handler(
+    async def bugtrack_wrapped_error_handler(
         request: "Request", exception: Exception
     ) -> "Any":
         try:
@@ -236,7 +236,7 @@ def _sentry_error_handler_lookup(
             if SanicIntegration.version and SanicIntegration.version == (21, 9):
                 await _context_exit(request)
 
-    return sentry_wrapped_error_handler
+    return bugtrack_wrapped_error_handler
 
 
 @ensure_integration_enabled(SanicIntegration)

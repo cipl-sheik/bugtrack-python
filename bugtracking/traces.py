@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.profiler.continuous_profiler import (
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 
 BAGGAGE_HEADER_NAME = "baggage"
-SENTRY_TRACE_HEADER_NAME = "sentry-trace"
+BUGTRACK_TRACE_HEADER_NAME = "bugtrack-trace"
 
 
 class SpanStatus(str, Enum):
@@ -59,7 +59,7 @@ _VALID_SPAN_STATUSES = frozenset(e.value for e in SpanStatus)
 
 
 # The source of a segment name, see
-# https://conventions.sentry.dev/attributes/sentry/#sentry-segment-name-source
+# https://conventions.bugtrack.dev/attributes/bugtrack/#bugtrack-segment-name-source
 class SegmentNameSource(str, Enum):
     COMPONENT = "component"
     CUSTOM = "custom"
@@ -216,8 +216,8 @@ class Span:
         self._name: str = name
         self._active: bool = active
         self._attributes: "Attributes" = {
-            ATTRIBUTE.SENTRY_ORIGIN: "manual",
-            ATTRIBUTE.SENTRY_TRACE_LIFECYCLE: "stream",
+            ATTRIBUTE.BUGTRACK_ORIGIN: "manual",
+            ATTRIBUTE.BUGTRACK_TRACE_LIFECYCLE: "stream",
         }
 
         if attributes:
@@ -339,14 +339,14 @@ class Span:
         # Set attributes from the segment. These are set on span end on purpose
         # so that we have the best chance to capture the segment's final name
         # (since it might change during its lifetime)
-        self.set_attribute(ATTRIBUTE.SENTRY_SEGMENT_ID, self._segment.span_id)
-        self.set_attribute(ATTRIBUTE.SENTRY_SEGMENT_NAME, self._segment.name)
+        self.set_attribute(ATTRIBUTE.BUGTRACK_SEGMENT_ID, self._segment.span_id)
+        self.set_attribute(ATTRIBUTE.BUGTRACK_SEGMENT_NAME, self._segment.name)
 
         # Set conversation ID if one is set and this is a correct kind of span
         conversation_id = self._scope.get_conversation_id()
         if conversation_id:
             has_ai_operation_name = ATTRIBUTE.GEN_AI_OPERATION_NAME in self._attributes
-            op = self._attributes.get(ATTRIBUTE.SENTRY_OP)
+            op = self._attributes.get(ATTRIBUTE.BUGTRACK_OP)
             has_gen_ai_op = isinstance(op, str) and (
                 op.startswith("ai.") or op.startswith("gen_ai.")
             )
@@ -377,7 +377,7 @@ class Span:
         if not client.is_active():
             return
 
-        # Finally, queue the span for sending to Sentry
+        # Finally, queue the span for sending to AppRadar
         self._scope._capture_span(self)
 
     def get_attributes(self) -> "Attributes":
@@ -505,7 +505,7 @@ class Span:
         Return the :py:class:`~bugtracking.tracing_utils.Baggage` associated with
         the segment.
 
-        The first time a new baggage with Sentry items is made, it will be frozen.
+        The first time a new baggage with AppRadar items is made, it will be frozen.
         """
         if not self._baggage or self._baggage.mutable:
             self._baggage = Baggage.populate_from_segment(self)
@@ -516,7 +516,7 @@ class Span:
         if not self._segment:
             return
 
-        yield SENTRY_TRACE_HEADER_NAME, self._to_traceparent()
+        yield BUGTRACK_TRACE_HEADER_NAME, self._to_traceparent()
 
         baggage = self._segment._get_baggage().serialize()
         if baggage:
@@ -532,16 +532,16 @@ class Span:
             "dynamic_sampling_context": self._dynamic_sampling_context(),
         }
 
-        if ATTRIBUTE.SENTRY_OP in self._attributes:
-            context["op"] = self._attributes[ATTRIBUTE.SENTRY_OP]
-        if ATTRIBUTE.SENTRY_ORIGIN in self._attributes:
-            context["origin"] = self._attributes[ATTRIBUTE.SENTRY_ORIGIN]
+        if ATTRIBUTE.BUGTRACK_OP in self._attributes:
+            context["op"] = self._attributes[ATTRIBUTE.BUGTRACK_OP]
+        if ATTRIBUTE.BUGTRACK_ORIGIN in self._attributes:
+            context["origin"] = self._attributes[ATTRIBUTE.BUGTRACK_ORIGIN]
 
         return context
 
     def _set_profile_id(self, profiler_id: "Optional[str]") -> None:
         if profiler_id is not None:
-            self.set_attribute(ATTRIBUTE.SENTRY_PROFILER_ID, profiler_id)
+            self.set_attribute(ATTRIBUTE.BUGTRACK_PROFILER_ID, profiler_id)
 
     def _start_profile(self) -> None:
         if not self._is_segment():
@@ -557,20 +557,20 @@ class Span:
 
         client = bugtracking.get_client()
 
-        self.set_attribute(ATTRIBUTE.SENTRY_PLATFORM, "python")
+        self.set_attribute(ATTRIBUTE.BUGTRACK_PLATFORM, "python")
         self.set_attribute(ATTRIBUTE.PROCESS_COMMAND_ARGS, sys.argv)
         self.set_attribute(
-            ATTRIBUTE.SENTRY_SDK_INTEGRATIONS, sorted(client.integrations.keys())
+            ATTRIBUTE.BUGTRACK_SDK_INTEGRATIONS, sorted(client.integrations.keys())
         )
-        if not self.get_attributes().get(ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE):
+        if not self.get_attributes().get(ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE):
             self.set_attribute(
-                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE,
+                ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE,
                 SegmentNameSource.CUSTOM.value,
             )
 
-        if client.options.get("dist") and ATTRIBUTE.SENTRY_DIST not in self._attributes:
+        if client.options.get("dist") and ATTRIBUTE.BUGTRACK_DIST not in self._attributes:
             self.set_attribute(
-                ATTRIBUTE.SENTRY_DIST, str(client.options["dist"]).strip()
+                ATTRIBUTE.BUGTRACK_DIST, str(client.options["dist"]).strip()
             )
 
     def _to_json(self) -> "SpanJSON":
@@ -623,11 +623,11 @@ class NoOpSpan(Span):
         self._attributes = {}
         if (
             attributes is not None
-            and ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE in attributes
+            and ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE in attributes
         ):
             # Attributes have already been formatted in start_span()
-            self._attributes[ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE] = attributes[
-                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE
+            self._attributes[ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE] = attributes[
+                ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE
             ]
 
         self._span_id: "Optional[str]" = None
@@ -706,17 +706,17 @@ class NoOpSpan(Span):
         return {}
 
     def set_attribute(self, key: str, value: "AttributeValue") -> None:
-        if key != ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE:
+        if key != ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE:
             return
 
-        super().set_attribute(ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE, value)
+        super().set_attribute(ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE, value)
 
     def set_attributes(self, attributes: "Attributes") -> None:
         for key, value in attributes.items():
-            if key != ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE:
+            if key != ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE:
                 continue
 
-            self.set_attribute(ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE, value)
+            self.set_attribute(ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE, value)
 
     def remove_attribute(self, key: str) -> None:
         pass

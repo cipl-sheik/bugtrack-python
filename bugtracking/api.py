@@ -105,11 +105,11 @@ def is_initialized() -> bool:
     """
     .. versionadded:: 2.0.0
 
-    Returns whether Sentry has been initialized or not.
+    Returns whether AppRadar has been initialized or not.
 
     If a client is available and the client is active
     (meaning it is configured to send data) then
-    Sentry is initialized.
+    AppRadar is initialized.
     """
     return get_client().is_active()
 

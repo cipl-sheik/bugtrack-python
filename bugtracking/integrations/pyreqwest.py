@@ -1,7 +1,7 @@
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Generator
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP, SPANDATA
@@ -61,12 +61,12 @@ class PyreqwestIntegration(Integration):
 
 def _patch_pyreqwest() -> None:
     # Patch Client Builders
-    _patch_builder_method(ClientBuilder, "build", sentry_async_middleware)
-    _patch_builder_method(SyncClientBuilder, "build", sentry_sync_middleware)
+    _patch_builder_method(ClientBuilder, "build", bugtrack_async_middleware)
+    _patch_builder_method(SyncClientBuilder, "build", bugtrack_sync_middleware)
 
     # Patch Request Builders
-    _patch_builder_method(OneOffRequestBuilder, "send", sentry_async_middleware)
-    _patch_builder_method(SyncOneOffRequestBuilder, "send", sentry_sync_middleware)
+    _patch_builder_method(OneOffRequestBuilder, "send", bugtrack_async_middleware)
+    _patch_builder_method(SyncOneOffRequestBuilder, "send", bugtrack_sync_middleware)
 
 
 def _patch_builder_method(cls: type, method_name: str, middleware: "Any") -> None:
@@ -75,23 +75,23 @@ def _patch_builder_method(cls: type, method_name: str, middleware: "Any") -> Non
 
     original_method = getattr(cls, method_name)
 
-    def sentry_patched_method(self: "Any", *args: "Any", **kwargs: "Any") -> "Any":
+    def bugtrack_patched_method(self: "Any", *args: "Any", **kwargs: "Any") -> "Any":
         integration = bugtracking.get_client().get_integration(PyreqwestIntegration)
 
-        if getattr(self, "_sentry_instrumented", False) or integration is None:
+        if getattr(self, "_bugtrack_instrumented", False) or integration is None:
             return original_method(self, *args, **kwargs)
 
         self.with_middleware(middleware)
 
         try:
-            self._sentry_instrumented = True
+            self._bugtrack_instrumented = True
         except (TypeError, AttributeError):
             # In case the instance itself is immutable or doesn't allow extra attributes
             pass
 
         return original_method(self, *args, **kwargs)
 
-    setattr(cls, method_name, sentry_patched_method)
+    setattr(cls, method_name, bugtrack_patched_method)
 
 
 def _get_breadcrumb_url_data(
@@ -111,7 +111,7 @@ def _get_breadcrumb_url_data(
 
 
 @contextmanager
-def _sentry_pyreqwest_span(
+def _bugtrack_pyreqwest_span(
     request: "Request", url_attributes: "Attributes"
 ) -> "Generator[Any, None, None]":
     parsed_url = None
@@ -127,8 +127,8 @@ def _sentry_pyreqwest_span(
         name=f"{request.method} {parsed_url.url if parsed_url else SENSITIVE_DATA_SUBSTITUTE}",
         attributes={
             **url_attributes,
-            ATTRIBUTE.SENTRY_OP: OP.HTTP_CLIENT,
-            ATTRIBUTE.SENTRY_ORIGIN: PyreqwestIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.HTTP_CLIENT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: PyreqwestIntegration.origin,
             ATTRIBUTE.HTTP_REQUEST_METHOD: request.method,
         },
     ) as span:
@@ -141,7 +141,7 @@ def _sentry_pyreqwest_span(
                 add_http_request_source(span)
 
 
-async def sentry_async_middleware(
+async def bugtrack_async_middleware(
     request: "Request",
     next_handler: "Next",
 ) -> "Response":
@@ -158,7 +158,7 @@ async def sentry_async_middleware(
     url_attributes = get_url_attributes(bugtracking.get_client(), parsed_url)
 
     response = None
-    with _sentry_pyreqwest_span(request, url_attributes) as span:
+    with _bugtrack_pyreqwest_span(request, url_attributes) as span:
         response = await next_handler.run(request)
         if span is not None:
             span.status = "error" if response.status >= 400 else "ok"
@@ -180,7 +180,7 @@ async def sentry_async_middleware(
     return response
 
 
-def sentry_sync_middleware(
+def bugtrack_sync_middleware(
     request: "Request", next_handler: "SyncNext"
 ) -> "SyncResponse":
     if bugtracking.get_client().get_integration(PyreqwestIntegration) is None:
@@ -196,7 +196,7 @@ def sentry_sync_middleware(
     url_attributes = get_url_attributes(bugtracking.get_client(), parsed_url)
 
     response = None
-    with _sentry_pyreqwest_span(request, url_attributes) as span:
+    with _bugtrack_pyreqwest_span(request, url_attributes) as span:
         response = next_handler.run(request)
         if span is not None:
             span.status = "error" if response.status >= 400 else "ok"

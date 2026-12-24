@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -40,8 +40,8 @@ class ClientInterceptor(
         with bugtracking.start_span(
             name="unary unary call to %s" % method,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GRPC_CLIENT,
-                ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GRPC_CLIENT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
                 ATTRIBUTE.RPC_METHOD: method,
             },
         ) as span:
@@ -71,8 +71,8 @@ class ClientInterceptor(
         with bugtracking.start_span(
             name="unary stream call to %s" % method,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GRPC_CLIENT,
-                ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GRPC_CLIENT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
                 ATTRIBUTE.RPC_METHOD: method,
             },
         ):

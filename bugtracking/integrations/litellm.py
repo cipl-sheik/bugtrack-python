@@ -1,7 +1,7 @@
 import copy
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking import consts
@@ -25,7 +25,7 @@ except ImportError:
 
 # Stash the span on a top-level key of the per-request kwargs dict litellm passes
 # to every callback, so it lives and dies with the request.
-_SPAN_KEY = "_sentry_span"
+_SPAN_KEY = "_bugtrack_span"
 
 
 def _store_span(kwargs: "Dict[str, Any]", span: "Any") -> None:
@@ -93,12 +93,12 @@ def _input_callback(kwargs: "Dict[str, Any]") -> None:
     span = bugtracking.start_span(
         name=f"{operation} {model}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: (
+            ATTRIBUTE.BUGTRACK_OP: (
                 consts.OP.GEN_AI_CHAT
                 if operation == "chat"
                 else consts.OP.GEN_AI_EMBEDDINGS
             ),
-            ATTRIBUTE.SENTRY_ORIGIN: LiteLLMIntegration.origin,
+            ATTRIBUTE.BUGTRACK_ORIGIN: LiteLLMIntegration.origin,
         },
     )
 
@@ -274,9 +274,9 @@ def _failure_callback(
 
 class LiteLLMIntegration(Integration):
     """
-    LiteLLM integration for Sentry.
+    LiteLLM integration for AppRadar.
 
-    This integration automatically captures LiteLLM API calls and sends them to Sentry
+    This integration automatically captures LiteLLM API calls and sends them to AppRadar
     for monitoring and error tracking. It supports all 100+ LLM providers that LiteLLM
     supports, including OpenAI, Anthropic, Google, Cohere, and many others.
 
@@ -294,7 +294,7 @@ class LiteLLMIntegration(Integration):
     import litellm
     import bugtracking
 
-    # Initialize Sentry with the LiteLLM integration
+    # Initialize AppRadar with the LiteLLM integration
     bugtracking.init(
         dsn="your-dsn",
         integrations=[

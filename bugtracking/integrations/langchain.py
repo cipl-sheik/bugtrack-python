@@ -5,7 +5,7 @@ from collections import OrderedDict
 from functools import wraps
 from typing import TYPE_CHECKING, NamedTuple
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.ai.utils import (
@@ -187,8 +187,8 @@ def _capture_exception(exc: "Any", scope: "Optional[Any]" = None) -> None:
     bugtracking.capture_event(event, hint=hint, scope=scope)
 
 
-class SentryLangchainCallback(BaseCallbackHandler):
-    """Callback handler that creates Sentry spans."""
+class LangchainCallback(BaseCallbackHandler):
+    """Callback handler that creates AppRadar spans."""
 
     def __init__(self) -> None:
         self.span_map: "OrderedDict[UUID, Union[Span, _AgentFrameworkChatGenerationContext]]" = OrderedDict()
@@ -223,7 +223,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
         return parsed
 
     def _create_span(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         run_id: "UUID",
         parent_id: "Optional[Any]",
         op: str,
@@ -242,8 +242,8 @@ class SentryLangchainCallback(BaseCallbackHandler):
                     else parent,
                     name=name,
                     attributes={
-                        ATTRIBUTE.SENTRY_OP: op,
-                        ATTRIBUTE.SENTRY_ORIGIN: origin,
+                        ATTRIBUTE.BUGTRACK_OP: op,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: origin,
                     },
                 )
 
@@ -251,8 +251,8 @@ class SentryLangchainCallback(BaseCallbackHandler):
             span = bugtracking.start_span(
                 name=name,
                 attributes={
-                    ATTRIBUTE.SENTRY_OP: op,
-                    ATTRIBUTE.SENTRY_ORIGIN: origin,
+                    ATTRIBUTE.BUGTRACK_OP: op,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: origin,
                 },
             )
 
@@ -260,7 +260,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
         return span
 
     def _create_generation_span(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         run_id: "UUID",
         parent_id: "Optional[Any]",
         op: str,
@@ -279,8 +279,8 @@ class SentryLangchainCallback(BaseCallbackHandler):
                     else parent,
                     name=name,
                     attributes={
-                        ATTRIBUTE.SENTRY_OP: op,
-                        ATTRIBUTE.SENTRY_ORIGIN: origin,
+                        ATTRIBUTE.BUGTRACK_OP: op,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: origin,
                     },
                 )
 
@@ -288,8 +288,8 @@ class SentryLangchainCallback(BaseCallbackHandler):
             context = _AgentFrameworkChatGenerationContext(
                 name=name,
                 attributes={
-                    ATTRIBUTE.SENTRY_OP: op,
-                    ATTRIBUTE.SENTRY_ORIGIN: origin,
+                    ATTRIBUTE.BUGTRACK_OP: op,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: origin,
                 },
             )
 
@@ -297,7 +297,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
         return context
 
     def _exit_span(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         span: "Span",
         run_id: "UUID",
     ) -> None:
@@ -305,7 +305,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
         del self.span_map[run_id]
 
     def on_llm_start(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         serialized: "Dict[str, Any]",
         prompts: "List[str]",
         *,
@@ -441,7 +441,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
             )
 
     def on_chat_model_start(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         serialized: "Dict[str, Any]",
         messages: "List[List[BaseMessage]]",
         *,
@@ -591,7 +591,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
             )
 
     def on_chat_model_end(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         response: "LLMResult",
         *,
         run_id: "UUID",
@@ -620,7 +620,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
             self._exit_span(span, run_id)
 
     def on_llm_end(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         response: "LLMResult",
         *,
         run_id: "UUID",
@@ -679,7 +679,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
             self._exit_span(span, run_id)
 
     def on_llm_error(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         error: "BaseException",
         *,
         run_id: "UUID",
@@ -689,7 +689,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
         self._handle_error(run_id, error)
 
     def on_chat_model_error(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         error: "Union[Exception, KeyboardInterrupt]",
         *,
         run_id: "UUID",
@@ -699,7 +699,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
         self._handle_error(run_id, error)
 
     def on_tool_start(
-        self: "SentryLangchainCallback",
+        self: "LangchainCallback",
         serialized: "Dict[str, Any]",
         input_str: str,
         *,
@@ -753,7 +753,7 @@ class SentryLangchainCallback(BaseCallbackHandler):
             )
 
     def on_tool_end(
-        self: "SentryLangchainCallback", output: str, *, run_id: "UUID", **kwargs: "Any"
+        self: "LangchainCallback", output: str, *, run_id: "UUID", **kwargs: "Any"
     ) -> "Any":
         """Run when tool ends running."""
         with capture_internal_exceptions():
@@ -1080,8 +1080,8 @@ def _wrap_configure(f: "Callable[..., Any]") -> "Callable[..., Any]":
         local_callbacks = local_callbacks or []
 
         # Handle each possible type of local_callbacks. For each type, we
-        # extract the list of callbacks to check for SentryLangchainCallback,
-        # and define a function that would add the SentryLangchainCallback
+        # extract the list of callbacks to check for LangchainCallback,
+        # and define a function that would add the LangchainCallback
         # to the existing callbacks list.
         if isinstance(local_callbacks, BaseCallbackManager):
             callbacks_list = local_callbacks.handlers
@@ -1109,20 +1109,20 @@ def _wrap_configure(f: "Callable[..., Any]") -> "Callable[..., Any]":
             inheritable_callbacks_list = []
 
         if not any(
-            isinstance(cb, SentryLangchainCallback)
+            isinstance(cb, LangchainCallback)
             for cb in itertools.chain(callbacks_list, inheritable_callbacks_list)
         ):
-            sentry_handler = SentryLangchainCallback()
+            bugtrack_handler = LangchainCallback()
             if isinstance(local_callbacks, BaseCallbackManager):
                 local_callbacks = local_callbacks.copy()
                 local_callbacks.handlers = [
                     *local_callbacks.handlers,
-                    sentry_handler,
+                    bugtrack_handler,
                 ]
             elif isinstance(local_callbacks, BaseCallbackHandler):
-                local_callbacks = [local_callbacks, sentry_handler]
+                local_callbacks = [local_callbacks, bugtrack_handler]
             else:
-                local_callbacks = [*local_callbacks, sentry_handler]
+                local_callbacks = [*local_callbacks, bugtrack_handler]
 
         return f(
             callback_manager_cls,
@@ -1148,8 +1148,8 @@ def _wrap_agent_executor_invoke(f: "Callable[..., Any]") -> "Callable[..., Any]"
         with bugtracking.start_span(
             name=f"invoke_agent {run_name}" if run_name else "invoke_agent",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_INVOKE_AGENT,
-                ATTRIBUTE.SENTRY_ORIGIN: LangchainIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_INVOKE_AGENT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: LangchainIntegration.origin,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "invoke_agent",
             },
         ) as span:
@@ -1197,8 +1197,8 @@ def _wrap_agent_executor_stream(f: "Callable[..., Any]") -> "Callable[..., Any]"
         span = bugtracking.start_span(
             name=f"invoke_agent {run_name}" if run_name else "invoke_agent",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_INVOKE_AGENT,
-                ATTRIBUTE.SENTRY_ORIGIN: LangchainIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_INVOKE_AGENT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: LangchainIntegration.origin,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "invoke_agent",
             },
         )

@@ -3,10 +3,6 @@
 Python SDK for AppRadar bug tracking. Reports unhandled exceptions and messages
 from Django, Flask, FastAPI and plain Python apps to an AppRadar project.
 
-This is a fork of [sentry-python](https://github.com/getsentry/sentry-python)
-(MIT). The capture side and framework integrations are unchanged; the transport
-sends each error event to AppRadar's `POST /api/v1/ingest` instead of Sentry.
-
 ## Install
 
 ```bash
@@ -96,14 +92,13 @@ except Exception:
     bugtracking.capture_exception()
 ```
 
-## Differences from sentry-python
+## What this package sends
 
-- Events go to `<dsn host>/api/v1/ingest` with the `X-BugTrack-Key` header, as
-  plain JSON (no envelope, no compression).
+- Events go to `BUGTRACK_URL` with the `X-BugTrack-Key` header, as plain JSON.
 - Only error and message events are sent. Transactions, sessions, logs,
   metrics, profiles and attachments are dropped.
 - Only the outermost exception of a chained exception is reported.
 - Events are trimmed to AppRadar's ingest limits (2 MB body, 2000-character
   message, 128 frames, 100 breadcrumbs, 64 tags).
 - Off by default: session tracking, client reports, compression, and
-  `sentry-trace`/`baggage` headers on outgoing HTTP requests.
+  trace headers on outgoing HTTP requests.

@@ -1,7 +1,7 @@
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP, SPANDATA
@@ -74,8 +74,8 @@ def _install_httpx2_client() -> None:
                 ),
                 attributes={
                     **url_attributes,
-                    ATTRIBUTE.SENTRY_OP: OP.HTTP_CLIENT,
-                    ATTRIBUTE.SENTRY_ORIGIN: Httpx2Integration.origin,
+                    ATTRIBUTE.BUGTRACK_OP: OP.HTTP_CLIENT,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: Httpx2Integration.origin,
                     ATTRIBUTE.HTTP_REQUEST_METHOD: request.method,
                 },
             )
@@ -144,8 +144,8 @@ def _install_httpx2_async_client() -> None:
                 ),
                 attributes={
                     **url_attributes,
-                    ATTRIBUTE.SENTRY_OP: OP.HTTP_CLIENT,
-                    ATTRIBUTE.SENTRY_ORIGIN: Httpx2Integration.origin,
+                    ATTRIBUTE.BUGTRACK_OP: OP.HTTP_CLIENT,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: Httpx2Integration.origin,
                     ATTRIBUTE.HTTP_REQUEST_METHOD: request.method,
                 },
             )

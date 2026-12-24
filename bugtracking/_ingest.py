@@ -1,4 +1,4 @@
-"""Convert Sentry protocol events into the AppRadar `POST /api/v1/ingest` payload.
+"""Convert AppRadar protocol events into the AppRadar `POST /api/v1/ingest` payload.
 
 The limits mirror the backend's `services.DefaultIngestLimits()`. Payloads are
 trimmed here so the SDK decides what is dropped from an oversize event.

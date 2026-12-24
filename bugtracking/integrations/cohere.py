@@ -2,7 +2,7 @@ import sys
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 from bugtracking import consts
 from bugtracking.ai.utils import set_data_normalized
@@ -181,9 +181,9 @@ def _wrap_chat(f: "Callable[..., Any]", streaming: bool) -> "Callable[..., Any]"
         span = bugtracking.start_span(
             name="cohere.client.Chat",
             attributes={
-                ATTRIBUTE.SENTRY_OP: consts.OP.GEN_AI_CHAT,
+                ATTRIBUTE.BUGTRACK_OP: consts.OP.GEN_AI_CHAT,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "chat",
-                ATTRIBUTE.SENTRY_ORIGIN: CohereIntegration.origin,
+                ATTRIBUTE.BUGTRACK_ORIGIN: CohereIntegration.origin,
             },
         )
 
@@ -276,9 +276,9 @@ def _wrap_embed(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name="Cohere Embedding Creation",
             attributes={
-                ATTRIBUTE.SENTRY_OP: consts.OP.GEN_AI_EMBEDDINGS,
+                ATTRIBUTE.BUGTRACK_OP: consts.OP.GEN_AI_EMBEDDINGS,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "embeddings",
-                ATTRIBUTE.SENTRY_ORIGIN: CohereIntegration.origin,
+                ATTRIBUTE.BUGTRACK_ORIGIN: CohereIntegration.origin,
             },
         ) as span:
             if (

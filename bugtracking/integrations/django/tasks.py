@@ -1,6 +1,6 @@
 from functools import wraps
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -25,7 +25,7 @@ def patch_tasks() -> None:
     old_task_enqueue = Task.enqueue
 
     @wraps(old_task_enqueue)
-    def _sentry_enqueue(self: "Any", *args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_enqueue(self: "Any", *args: "Any", **kwargs: "Any") -> "Any":
         from bugtracking.integrations.django import DjangoIntegration  # noqa: PLC0415
 
         integration = bugtracking.get_client().get_integration(DjangoIntegration)
@@ -40,10 +40,10 @@ def patch_tasks() -> None:
         with bugtracking.start_span(
             name=name,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.QUEUE_PUBLISH,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PUBLISH,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
             },
         ):
             return old_task_enqueue(self, *args, **kwargs)
 
-    Task.enqueue = _sentry_enqueue
+    Task.enqueue = _bugtrack_enqueue

@@ -1,7 +1,7 @@
 import contextlib
 import weakref
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -51,17 +51,17 @@ class TornadoIntegration(Integration):
 
         old_execute = RequestHandler._execute
 
-        async def sentry_execute_request_handler(
+        async def bugtrack_execute_request_handler(
             self: "RequestHandler", *args: "Any", **kwargs: "Any"
         ) -> "Any":
             with _handle_request_impl(self):
                 return await old_execute(self, *args, **kwargs)
 
-        RequestHandler._execute = sentry_execute_request_handler
+        RequestHandler._execute = bugtrack_execute_request_handler
 
         old_log_exception = RequestHandler.log_exception
 
-        def sentry_log_exception(
+        def bugtrack_log_exception(
             self: "Any",
             ty: type,
             value: BaseException,
@@ -72,7 +72,7 @@ class TornadoIntegration(Integration):
             _capture_exception(ty, value, tb)
             return old_log_exception(self, ty, value, tb, *args, **kwargs)
 
-        RequestHandler.log_exception = sentry_log_exception
+        RequestHandler.log_exception = bugtrack_log_exception
 
 
 _DEFAULT_ROOT_SPAN_NAME = "generic Tornado request"
@@ -100,7 +100,7 @@ def _handle_request_impl(self: "RequestHandler") -> "Generator[None, None, None]
         scope.set_custom_sampling_context({"tornado_request": self.request})
 
         scope.set_attribute(
-            ATTRIBUTE.SENTRY_IS_LOCALHOST,
+            ATTRIBUTE.BUGTRACK_IS_LOCALHOST,
             _is_localhost(
                 client_ip=_get_client_ip(self.request),
                 host_header=self.request.headers.get("Host"),
@@ -123,9 +123,9 @@ def _handle_request_impl(self: "RequestHandler") -> "Generator[None, None, None]
             name=_DEFAULT_ROOT_SPAN_NAME,
             attributes={
                 **request_attributes,
-                ATTRIBUTE.SENTRY_OP: OP.HTTP_SERVER,
-                ATTRIBUTE.SENTRY_ORIGIN: TornadoIntegration.origin,
-                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.ROUTE,
+                ATTRIBUTE.BUGTRACK_OP: OP.HTTP_SERVER,
+                ATTRIBUTE.BUGTRACK_ORIGIN: TornadoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.ROUTE,
             },
             parent_span=None,
         ) as span:
@@ -139,7 +139,7 @@ def _handle_request_impl(self: "RequestHandler") -> "Generator[None, None, None]
                         if span_name:
                             span.name = span_name
                             span.set_attribute(
-                                ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE,
+                                ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE,
                                 SegmentNameSource.COMPONENT,
                             )
 

@@ -1,7 +1,7 @@
 """
 Instrumentation for Redis Blaster (rb)
 
-https://github.com/getsentry/rb
+https://github.com/cipl-sheik/rb
 """
 
 from bugtracking.integrations.redis._sync_common import patch_redis_client

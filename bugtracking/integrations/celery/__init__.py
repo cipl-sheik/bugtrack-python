@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking import isolation_scope
@@ -164,7 +164,7 @@ def _update_celery_task_headers(
 ) -> "dict[str, Any]":
     """
     Updates the headers of the Celery task with the tracing information
-    and eventually Sentry Crons monitoring information for beat tasks.
+    and eventually AppRadar Crons monitoring information for beat tasks.
     """
     updated_headers = original_headers.copy()
     with capture_internal_exceptions():
@@ -177,7 +177,7 @@ def _update_celery_task_headers(
         if monitor_beat_tasks:
             headers.update(
                 {
-                    "sentry-monitor-start-timestamp-s": "%.9f"
+                    "bugtrack-monitor-start-timestamp-s": "%.9f"
                     % _now_seconds_since_epoch(),
                 }
             )
@@ -185,21 +185,21 @@ def _update_celery_task_headers(
         # Add the time the task was enqueued to the headers
         # This is used in the consumer to calculate the latency
         updated_headers.update(
-            {"sentry-task-enqueued-time": _now_seconds_since_epoch()}
+            {"bugtrack-task-enqueued-time": _now_seconds_since_epoch()}
         )
 
         if headers:
             existing_baggage = updated_headers.get(BAGGAGE_HEADER_NAME)
-            sentry_baggage = headers.get(BAGGAGE_HEADER_NAME)
+            bugtrack_baggage = headers.get(BAGGAGE_HEADER_NAME)
 
-            combined_baggage = sentry_baggage or existing_baggage
-            if sentry_baggage and existing_baggage:
-                # Merge incoming and sentry baggage, where the sentry trace information
+            combined_baggage = bugtrack_baggage or existing_baggage
+            if bugtrack_baggage and existing_baggage:
+                # Merge incoming and bugtrack baggage, where the bugtrack trace information
                 # in the incoming baggage takes precedence and the third-party items
                 # are concatenated.
                 incoming = Baggage.from_incoming_header(existing_baggage)
-                combined = Baggage.from_incoming_header(sentry_baggage)
-                combined.sentry_items.update(incoming.sentry_items)
+                combined = Baggage.from_incoming_header(bugtrack_baggage)
+                combined.bugtrack_items.update(incoming.bugtrack_items)
                 combined.third_party_items = ",".join(
                     [
                         x
@@ -225,11 +225,11 @@ def _update_celery_task_headers(
             if combined_baggage:
                 updated_headers["headers"][BAGGAGE_HEADER_NAME] = combined_baggage
 
-            # Add the Sentry options potentially added in
+            # Add the AppRadar options potentially added in
             # `_apply_crons_data_to_schedule_entry` to the headers (done when
             # auto-instrumenting Celery Beat tasks)
             for key, value in updated_headers.items():
-                if key.startswith("sentry-"):
+                if key.startswith("bugtrack-"):
                     updated_headers["headers"][key] = value
 
             # Preserve user-provided custom headers in the inner "headers" dict
@@ -253,7 +253,7 @@ def _wrap_task_run(f: "F") -> "F":
 
         kwarg_headers = kwargs.get("headers") or {}
         propagate_traces = kwarg_headers.pop(
-            "sentry-propagate-traces", integration.propagate_traces
+            "bugtrack-propagate-traces", integration.propagate_traces
         )
 
         if not propagate_traces:
@@ -273,8 +273,8 @@ def _wrap_task_run(f: "F") -> "F":
             span = bugtracking.start_span(
                 name=task_name,
                 attributes={
-                    ATTRIBUTE.SENTRY_OP: OP.QUEUE_PUBLISH,
-                    ATTRIBUTE.SENTRY_ORIGIN: CeleryIntegration.origin,
+                    ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PUBLISH,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: CeleryIntegration.origin,
                 },
             )
 
@@ -333,9 +333,9 @@ def _wrap_tracer(task: "Any", f: "F") -> "F":
                     name=task_name,
                     parent_span=None,  # make this a segment
                     attributes={
-                        ATTRIBUTE.SENTRY_ORIGIN: CeleryIntegration.origin,
-                        ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK.value,
-                        ATTRIBUTE.SENTRY_OP: OP.QUEUE_PROCESS,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: CeleryIntegration.origin,
+                        ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK.value,
+                        ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PROCESS,
                     },
                 )
 
@@ -372,8 +372,8 @@ def _wrap_task_call(task: "Any", f: "F") -> "F":
                 return f(*args, **kwargs)
 
             attributes: "Attributes" = {
-                ATTRIBUTE.SENTRY_OP: OP.QUEUE_PROCESS,
-                ATTRIBUTE.SENTRY_ORIGIN: CeleryIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PROCESS,
+                ATTRIBUTE.BUGTRACK_ORIGIN: CeleryIntegration.origin,
             }
 
             with capture_internal_exceptions():
@@ -385,10 +385,10 @@ def _wrap_task_call(task: "Any", f: "F") -> "F":
             with capture_internal_exceptions():
                 if (
                     task.request.headers is not None
-                    and "sentry-task-enqueued-time" in task.request.headers
+                    and "bugtrack-task-enqueued-time" in task.request.headers
                 ):
                     latency = _now_seconds_since_epoch() - task.request.headers.pop(
-                        "sentry-task-enqueued-time"
+                        "bugtrack-task-enqueued-time"
                     )
 
             if latency is not None:
@@ -422,10 +422,10 @@ def _wrap_task_call(task: "Any", f: "F") -> "F":
 def _patch_build_tracer() -> None:
     original_build_tracer = trace.build_tracer
 
-    def sentry_build_tracer(
+    def bugtrack_build_tracer(
         name: "Any", task: "Any", *args: "Any", **kwargs: "Any"
     ) -> "Any":
-        if not getattr(task, "_sentry_is_patched", False):
+        if not getattr(task, "_bugtrack_is_patched", False):
             # determine whether Celery will use __call__ or run and patch
             # accordingly
             if task_has_custom(task, "__call__"):
@@ -436,11 +436,11 @@ def _patch_build_tracer() -> None:
             # `build_tracer` is apparently called for every task
             # invocation. Can't wrap every celery task for every invocation
             # or we will get infinitely nested wrapper functions.
-            task._sentry_is_patched = True
+            task._bugtrack_is_patched = True
 
         return _wrap_tracer(task, original_build_tracer(name, task, *args, **kwargs))
 
-    trace.build_tracer = sentry_build_tracer
+    trace.build_tracer = bugtrack_build_tracer
 
 
 def _patch_task_apply_async() -> None:
@@ -456,7 +456,7 @@ def _patch_worker_exit() -> None:
     # call os._exit
     original_workloop = Worker.workloop
 
-    def sentry_workloop(*args: "Any", **kwargs: "Any") -> "Any":
+    def bugtrack_workloop(*args: "Any", **kwargs: "Any") -> "Any":
         try:
             return original_workloop(*args, **kwargs)
         finally:
@@ -467,13 +467,13 @@ def _patch_worker_exit() -> None:
                 ):
                     bugtracking.flush()
 
-    Worker.workloop = sentry_workloop
+    Worker.workloop = bugtrack_workloop
 
 
 def _patch_producer_publish() -> None:
     original_publish = Producer.publish
 
-    def sentry_publish(self: "Producer", *args: "Any", **kwargs: "Any") -> "Any":
+    def bugtrack_publish(self: "Producer", *args: "Any", **kwargs: "Any") -> "Any":
         client = bugtracking.get_client()
         if client.get_integration(CeleryIntegration) is None:
             return original_publish(self, *args, **kwargs)
@@ -498,8 +498,8 @@ def _patch_producer_publish() -> None:
             return original_publish(self, *args, **kwargs)
 
         attributes: "Attributes" = {
-            ATTRIBUTE.SENTRY_OP: OP.QUEUE_PUBLISH,
-            ATTRIBUTE.SENTRY_ORIGIN: CeleryIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PUBLISH,
+            ATTRIBUTE.BUGTRACK_ORIGIN: CeleryIntegration.origin,
         }
 
         if task_id is not None:
@@ -521,4 +521,4 @@ def _patch_producer_publish() -> None:
         with bugtracking.start_span(name=task_name, attributes=attributes):
             return original_publish(self, *args, **kwargs)
 
-    Producer.publish = sentry_publish
+    Producer.publish = bugtrack_publish

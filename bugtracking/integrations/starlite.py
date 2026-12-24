@@ -1,13 +1,13 @@
 from contextlib import nullcontext
 from copy import deepcopy
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
 from bugtracking.data_collection import _apply_key_value_collection_filtering
 from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
-from bugtracking.integrations.asgi import SentryAsgiMiddleware
+from bugtracking.integrations.asgi import AsgiMiddleware
 from bugtracking.traces import SegmentNameSource
 from bugtracking.utils import (
     ensure_integration_enabled,
@@ -72,7 +72,7 @@ class StarliteIntegration(Integration):
         patch_http_route_handle()
 
 
-class SentryStarliteASGIMiddleware(SentryAsgiMiddleware):
+class StarliteASGIMiddleware(AsgiMiddleware):
     def __init__(
         self, app: "ASGIApp", span_origin: str = StarliteIntegration.origin
     ) -> None:
@@ -87,7 +87,7 @@ class SentryStarliteASGIMiddleware(SentryAsgiMiddleware):
 def patch_app_init() -> None:
     """
     Replaces the Starlite class's `__init__` function in order to inject `after_exception` handlers and set the
-    `SentryStarliteASGIMiddleware` as the outmost middleware in the stack.
+    `StarliteASGIMiddleware` as the outmost middleware in the stack.
     See:
     - https://starlite-api.github.io/starlite/usage/0-the-starlite-app/5-application-hooks/#after-exception
     - https://starlite-api.github.io/starlite/usage/7-middleware/0-middleware-intro/
@@ -109,7 +109,7 @@ def patch_app_init() -> None:
         )
 
         middleware = kwargs.get("middleware") or []
-        kwargs["middleware"] = [SentryStarliteASGIMiddleware, *middleware]
+        kwargs["middleware"] = [StarliteASGIMiddleware, *middleware]
         old__init__(self, *args, **kwargs)
 
     Starlite.__init__ = injection_wrapper
@@ -131,7 +131,7 @@ def patch_middlewares() -> None:
 def enable_span_for_middleware(middleware: "Middleware") -> "Middleware":
     if (
         not hasattr(middleware, "__call__")
-        or middleware is SentryStarliteASGIMiddleware
+        or middleware is StarliteASGIMiddleware
     ):
         return middleware
 
@@ -159,15 +159,15 @@ def enable_span_for_middleware(middleware: "Middleware") -> "Middleware":
             return bugtracking.start_span(
                 name=name,
                 attributes={
-                    ATTRIBUTE.SENTRY_OP: op,
-                    ATTRIBUTE.SENTRY_ORIGIN: StarliteIntegration.origin,
+                    ATTRIBUTE.BUGTRACK_OP: op,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: StarliteIntegration.origin,
                     ATTRIBUTE.MIDDLEWARE_NAME: middleware_name,
                 },
             )
 
         with _start_middleware_span(op=OP.MIDDLEWARE, name=middleware_name):
             # Creating spans for the "receive" callback
-            async def _sentry_receive(
+            async def _bugtrack_receive(
                 *args: "Any", **kwargs: "Any"
             ) -> "Union[HTTPReceiveMessage, WebSocketReceiveMessage]":
                 if bugtracking.get_client().get_integration(StarliteIntegration) is None:
@@ -179,11 +179,11 @@ def enable_span_for_middleware(middleware: "Middleware") -> "Middleware":
                     return await receive(*args, **kwargs)
 
             receive_name = getattr(receive, "__name__", str(receive))
-            receive_patched = receive_name == "_sentry_receive"
-            new_receive = _sentry_receive if not receive_patched else receive
+            receive_patched = receive_name == "_bugtrack_receive"
+            new_receive = _bugtrack_receive if not receive_patched else receive
 
             # Creating spans for the "send" callback
-            async def _sentry_send(message: "Message") -> None:
+            async def _bugtrack_send(message: "Message") -> None:
                 if bugtracking.get_client().get_integration(StarliteIntegration) is None:
                     return await send(message)
                 with _start_middleware_span(
@@ -193,8 +193,8 @@ def enable_span_for_middleware(middleware: "Middleware") -> "Middleware":
                     return await send(message)
 
             send_name = getattr(send, "__name__", str(send))
-            send_patched = send_name == "_sentry_send"
-            new_send = _sentry_send if not send_patched else send
+            send_patched = send_name == "_bugtrack_send"
+            new_send = _bugtrack_send if not send_patched else send
 
             return await old_call(self, scope, new_receive, new_send)
 
@@ -219,7 +219,7 @@ def patch_http_route_handle() -> None:
         if client.get_integration(StarliteIntegration) is None:
             return await old_handle(self, scope, receive, send)
 
-        sentry_scope = bugtracking.get_isolation_scope()
+        bugtrack_scope = bugtracking.get_isolation_scope()
         request: "Request[Any, Any]" = scope["app"].request_class(
             scope=scope, receive=receive, send=send
         )
@@ -250,7 +250,7 @@ def patch_http_route_handle() -> None:
             source = SegmentNameSource.ROUTE
 
         bugtracking.set_transaction_name(name, source)
-        sentry_scope.set_transaction_name(name, source)
+        bugtrack_scope.set_transaction_name(name, source)
 
         def event_processor(event: "Event", _: "Hint") -> "Event":
             request_info = event.get("request", {})
@@ -272,8 +272,8 @@ def patch_http_route_handle() -> None:
             event["request"] = deepcopy(request_info)
             return event
 
-        sentry_scope._name = StarliteIntegration.identifier
-        sentry_scope.add_event_processor(event_processor)
+        bugtrack_scope._name = StarliteIntegration.identifier
+        bugtrack_scope.add_event_processor(event_processor)
 
         return await old_handle(self, scope, receive, send)
 
@@ -307,8 +307,8 @@ def exception_handler(exc: Exception, scope: "StarliteScope", _: "State") -> Non
         user_info = retrieve_user_from_scope(scope)
 
     if user_info and isinstance(user_info, dict):
-        sentry_scope = bugtracking.get_isolation_scope()
-        sentry_scope.set_user(user_info)
+        bugtrack_scope = bugtracking.get_isolation_scope()
+        bugtrack_scope.set_user(user_info)
 
     event, hint = event_from_exception(
         exc,

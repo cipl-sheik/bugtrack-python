@@ -1,5 +1,5 @@
 """
-This module contains type definitions for the Sentry SDK's public API.
+This module contains type definitions for the AppRadar SDK's public API.
 The types are re-exported from the internal module `bugtracking._types`.
 
 Disclaimer: Since types are a form of documentation, type definitions

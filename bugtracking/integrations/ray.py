@@ -2,7 +2,7 @@ import functools
 import inspect
 import sys
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -32,31 +32,31 @@ if TYPE_CHECKING:
     from bugtracking.utils import ExcInfo
 
 
-def _check_sentry_initialized() -> None:
+def _check_bugtrack_initialized() -> None:
     if bugtracking.get_client().is_active():
         return
 
     logger.debug(
-        "[Tracing] Sentry not initialized in ray cluster worker, performance data will be discarded."
+        "[Tracing] AppRadar not initialized in ray cluster worker, performance data will be discarded."
     )
 
 
-def _insert_sentry_tracing_in_signature(func: "Callable[..., Any]") -> None:
-    # Patching new_func signature to add the _sentry_tracing parameter to it
+def _insert_bugtrack_tracing_in_signature(func: "Callable[..., Any]") -> None:
+    # Patching new_func signature to add the _bugtrack_tracing parameter to it
     # Ray later inspects the signature and finds the unexpected parameter otherwise
     signature = inspect.signature(func)
     params = list(signature.parameters.values())
-    sentry_tracing_param = inspect.Parameter(
-        "_sentry_tracing",
+    bugtrack_tracing_param = inspect.Parameter(
+        "_bugtrack_tracing",
         kind=inspect.Parameter.KEYWORD_ONLY,
         default=None,
     )
 
     # Keyword only arguments are penultimate if function has variadic keyword arguments
     if params and params[-1].kind is inspect.Parameter.VAR_KEYWORD:
-        params.insert(-1, sentry_tracing_param)
+        params.insert(-1, bugtrack_tracing_param)
     else:
-        params.append(sentry_tracing_param)
+        params.append(bugtrack_tracing_param)
 
     func.__signature__ = signature.replace(parameters=params)  # type: ignore[attr-defined]
 
@@ -86,20 +86,20 @@ def _patch_ray_remote() -> None:
             @functools.wraps(user_f)
             def new_func(
                 *f_args: "Any",
-                _sentry_tracing: "Optional[dict[str, Any]]" = None,
+                _bugtrack_tracing: "Optional[dict[str, Any]]" = None,
                 **f_kwargs: "Any",
             ) -> "Any":
-                _check_sentry_initialized()
+                _check_bugtrack_initialized()
 
-                bugtracking.continue_trace(_sentry_tracing or {})
+                bugtracking.continue_trace(_bugtrack_tracing or {})
 
                 function_name = qualname_from_function(user_f)
                 with bugtracking.start_span(
                     name="unknown Ray task" if function_name is None else function_name,
                     attributes={
-                        ATTRIBUTE.SENTRY_OP: OP.QUEUE_PROCESS,
-                        ATTRIBUTE.SENTRY_ORIGIN: RayIntegration.origin,
-                        ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK,
+                        ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PROCESS,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: RayIntegration.origin,
+                        ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK,
                     },
                     parent_span=None,
                 ):
@@ -112,7 +112,7 @@ def _patch_ray_remote() -> None:
 
                     return result
 
-            _insert_sentry_tracing_in_signature(new_func)
+            _insert_bugtrack_tracing_in_signature(new_func)
 
             if f:
                 rv = old_remote(new_func)
@@ -135,7 +135,7 @@ def _patch_ray_remote() -> None:
                     }
                     try:
                         result = old_remote_method(
-                            *args, **kwargs, _sentry_tracing=tracing
+                            *args, **kwargs, _bugtrack_tracing=tracing
                         )
                     except Exception:
                         exc_info = sys.exc_info()
@@ -147,8 +147,8 @@ def _patch_ray_remote() -> None:
                 with bugtracking.start_span(
                     name="unknown Ray task" if function_name is None else function_name,
                     attributes={
-                        ATTRIBUTE.SENTRY_OP: OP.QUEUE_PUBLISH,
-                        ATTRIBUTE.SENTRY_ORIGIN: RayIntegration.origin,
+                        ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PUBLISH,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: RayIntegration.origin,
                     },
                 ):
                     tracing = {
@@ -157,7 +157,7 @@ def _patch_ray_remote() -> None:
                     }
                     try:
                         result = old_remote_method(
-                            *args, **kwargs, _sentry_tracing=tracing
+                            *args, **kwargs, _bugtrack_tracing=tracing
                         )
                     except Exception:
                         exc_info = sys.exc_info()

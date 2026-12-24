@@ -1,7 +1,7 @@
 import sys
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 from bugtracking.integrations import DidNotEnable
 from bugtracking.traces import Span
@@ -26,14 +26,14 @@ except ImportError:
 
 def _has_active_agent_span(context_wrapper: "agents.RunContextWrapper") -> bool:
     """Check if there's an active agent span for this context"""
-    return getattr(context_wrapper, "_sentry_current_agent", None) is not None
+    return getattr(context_wrapper, "_bugtrack_current_agent", None) is not None
 
 
 def _get_current_agent(
     context_wrapper: "agents.RunContextWrapper",
 ) -> "Optional[agents.Agent]":
     """Get the current agent from context wrapper"""
-    return getattr(context_wrapper, "_sentry_current_agent", None)
+    return getattr(context_wrapper, "_bugtrack_current_agent", None)
 
 
 def _maybe_start_agent_span(
@@ -50,23 +50,23 @@ def _maybe_start_agent_span(
     Returns the new span if started, or the existing span if conditions aren't met.
     """
     if not (should_run_agent_start_hooks and agent and context_wrapper):
-        return getattr(context_wrapper, "_sentry_agent_span", None)
+        return getattr(context_wrapper, "_bugtrack_agent_span", None)
 
     # End any existing span for a different agent
     if _has_active_agent_span(context_wrapper):
         current_agent = _get_current_agent(context_wrapper)
         if current_agent and current_agent != agent:
-            span = getattr(context_wrapper, "_sentry_agent_span", None)
+            span = getattr(context_wrapper, "_bugtrack_agent_span", None)
             if span:
                 update_invoke_agent_span(span=span, agent=agent)
                 span.__exit__(None, None, None)
-                delattr(context_wrapper, "_sentry_agent_span")
+                delattr(context_wrapper, "_bugtrack_agent_span")
 
     # Store the agent on the context wrapper so we can access it later
-    context_wrapper._sentry_current_agent = agent  # type: ignore[attr-defined]
+    context_wrapper._bugtrack_current_agent = agent  # type: ignore[attr-defined]
     span = invoke_agent_span(context_wrapper, agent, span_kwargs)
-    context_wrapper._sentry_agent_span = span  # type: ignore[attr-defined]
-    agent._sentry_agent_span = span
+    context_wrapper._bugtrack_agent_span = span  # type: ignore[attr-defined]
+    agent._bugtrack_agent_span = span
 
     if not is_streaming:
         return span
@@ -110,11 +110,11 @@ async def _run_single_turn(
     except Exception:
         exc_info = sys.exc_info()
         with capture_internal_exceptions():
-            span = getattr(context_wrapper, "_sentry_agent_span", None)
+            span = getattr(context_wrapper, "_bugtrack_agent_span", None)
             if span:
                 update_invoke_agent_span(span=span, agent=agent)
                 span.__exit__(*exc_info)
-                delattr(context_wrapper, "_sentry_agent_span")
+                delattr(context_wrapper, "_bugtrack_agent_span")
         reraise(*exc_info)
 
     return result
@@ -188,11 +188,11 @@ async def _run_single_turn_streamed(
     except Exception:
         exc_info = sys.exc_info()
         with capture_internal_exceptions():
-            span = getattr(context_wrapper, "_sentry_agent_span", None)
+            span = getattr(context_wrapper, "_bugtrack_agent_span", None)
             if span:
                 update_invoke_agent_span(span=span, agent=agent)
                 span.__exit__(*exc_info)
-                delattr(context_wrapper, "_sentry_agent_span")
+                delattr(context_wrapper, "_bugtrack_agent_span")
         reraise(*exc_info)
 
     return result
@@ -221,18 +221,18 @@ async def _execute_handoffs(
     except Exception:
         exc_info = sys.exc_info()
         with capture_internal_exceptions():
-            span = getattr(context_wrapper, "_sentry_agent_span", None)
+            span = getattr(context_wrapper, "_bugtrack_agent_span", None)
             if span:
                 update_invoke_agent_span(span=span, agent=agent)
                 span.__exit__(*exc_info)
-                delattr(context_wrapper, "_sentry_agent_span")
+                delattr(context_wrapper, "_bugtrack_agent_span")
         reraise(*exc_info)
 
-    span = getattr(context_wrapper, "_sentry_agent_span", None)
+    span = getattr(context_wrapper, "_bugtrack_agent_span", None)
     if span:
         update_invoke_agent_span(span=span, agent=agent)
         span.__exit__(None, None, None)
-        delattr(context_wrapper, "_sentry_agent_span")
+        delattr(context_wrapper, "_bugtrack_agent_span")
 
     return result
 
@@ -259,17 +259,17 @@ async def _execute_final_output(
     except Exception:
         exc_info = sys.exc_info()
         with capture_internal_exceptions():
-            span = getattr(context_wrapper, "_sentry_agent_span", None)
+            span = getattr(context_wrapper, "_bugtrack_agent_span", None)
             if span:
                 update_invoke_agent_span(span=span, agent=agent, output=final_output)
                 span.__exit__(*exc_info)
-                delattr(context_wrapper, "_sentry_agent_span")
+                delattr(context_wrapper, "_bugtrack_agent_span")
         reraise(*exc_info)
 
-    span = getattr(context_wrapper, "_sentry_agent_span", None)
+    span = getattr(context_wrapper, "_bugtrack_agent_span", None)
     if span:
         update_invoke_agent_span(span=span, agent=agent, output=final_output)
         span.__exit__(None, None, None)
-        delattr(context_wrapper, "_sentry_agent_span")
+        delattr(context_wrapper, "_bugtrack_agent_span")
 
     return result

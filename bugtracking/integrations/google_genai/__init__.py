@@ -7,7 +7,7 @@ from typing import (
     List,
 )
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -82,8 +82,8 @@ def _wrap_generate_content_stream(f: "Callable[..., Any]") -> "Callable[..., Any
         chat_span = bugtracking.start_span(
             name=f"chat {model_name}",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-                ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "chat",
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: GEN_AI_SYSTEM,
                 ATTRIBUTE.GEN_AI_REQUEST_MODEL: model_name,
@@ -146,8 +146,8 @@ def _wrap_async_generate_content_stream(
         chat_span = bugtracking.start_span(
             name=f"chat {model_name}",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-                ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "chat",
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: GEN_AI_SYSTEM,
                 ATTRIBUTE.GEN_AI_REQUEST_MODEL: model_name,
@@ -206,8 +206,8 @@ def _wrap_generate_content(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name=f"chat {model_name}",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-                ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "chat",
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: GEN_AI_SYSTEM,
                 ATTRIBUTE.GEN_AI_REQUEST_MODEL: model_name,
@@ -249,8 +249,8 @@ def _wrap_async_generate_content(f: "Callable[..., Any]") -> "Callable[..., Any]
         with bugtracking.start_span(
             name=f"chat {model_name}",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_CHAT,
-                ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_CHAT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "chat",
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: GEN_AI_SYSTEM,
                 ATTRIBUTE.GEN_AI_REQUEST_MODEL: model_name,
@@ -286,8 +286,8 @@ def _wrap_embed_content(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name=f"embeddings {model_name}",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_EMBEDDINGS,
-                ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_EMBEDDINGS,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "embeddings",
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: GEN_AI_SYSTEM,
                 ATTRIBUTE.GEN_AI_REQUEST_MODEL: model_name,
@@ -324,8 +324,8 @@ def _wrap_async_embed_content(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name=f"embeddings {model_name}",
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_EMBEDDINGS,
-                ATTRIBUTE.SENTRY_ORIGIN: ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_EMBEDDINGS,
+                ATTRIBUTE.BUGTRACK_ORIGIN: ORIGIN,
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "embeddings",
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: GEN_AI_SYSTEM,
                 ATTRIBUTE.GEN_AI_REQUEST_MODEL: model_name,

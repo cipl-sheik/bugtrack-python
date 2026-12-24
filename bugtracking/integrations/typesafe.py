@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from functools import wraps
 from typing import TYPE_CHECKING, cast
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -243,8 +243,8 @@ def _wrap_system_one(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name=f"decide {model}".strip(),
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_DECIDE,
-                ATTRIBUTE.SENTRY_ORIGIN: TypeSafeIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_DECIDE,
+                ATTRIBUTE.BUGTRACK_ORIGIN: TypeSafeIntegration.origin,
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: "typesafe",
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "decide",
             },
@@ -331,8 +331,8 @@ def _wrap_system_one_async(f: "Callable[..., Any]") -> "Callable[..., Any]":
         with bugtracking.start_span(
             name=f"decide {model}".strip(),
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GEN_AI_DECIDE,
-                ATTRIBUTE.SENTRY_ORIGIN: TypeSafeIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_DECIDE,
+                ATTRIBUTE.BUGTRACK_ORIGIN: TypeSafeIntegration.origin,
                 ATTRIBUTE.GEN_AI_PROVIDER_NAME: "typesafe",
                 ATTRIBUTE.GEN_AI_OPERATION_NAME: "decide",
             },

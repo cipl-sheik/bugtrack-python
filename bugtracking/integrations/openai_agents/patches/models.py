@@ -3,13 +3,13 @@ import time
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import DidNotEnable
 from bugtracking.traces import BAGGAGE_HEADER_NAME, Span
 from bugtracking.tracing_utils import (
-    add_sentry_baggage_to_headers,
+    add_bugtrack_baggage_to_headers,
     should_propagate_trace,
 )
 from bugtracking.utils import logger
@@ -50,7 +50,7 @@ def _inject_trace_propagation_headers(
                 )
             )
             if key == BAGGAGE_HEADER_NAME:
-                add_sentry_baggage_to_headers(headers, value)
+                add_bugtrack_baggage_to_headers(headers, value)
             else:
                 headers[key] = value
 
@@ -72,7 +72,7 @@ def _get_model(
 
     # Capture the request model name for spans (agent.model can be None when using defaults)
     request_model_name = model.model if hasattr(model, "model") else str(model)
-    agent._sentry_request_model = request_model_name
+    agent._bugtrack_request_model = request_model_name
 
     # Wrap _fetch_response if it exists (for OpenAI models) to capture response model
     if hasattr(model, "_fetch_response"):
@@ -82,7 +82,7 @@ def _get_model(
         async def wrapped_fetch_response(*args: "Any", **kwargs: "Any") -> "Any":
             response = await original_fetch_response(*args, **kwargs)
             if hasattr(response, "model") and response.model:
-                agent._sentry_response_model = str(response.model)
+                agent._bugtrack_response_model = str(response.model)
             return response
 
         model._fetch_response = wrapped_fetch_response
@@ -105,9 +105,9 @@ def _get_model(
             result = await original_get_response(*args, **kwargs)
 
             # Get response model captured from _fetch_response and clean up
-            response_model = getattr(agent, "_sentry_response_model", None)
+            response_model = getattr(agent, "_bugtrack_response_model", None)
             if response_model:
-                delattr(agent, "_sentry_response_model")
+                delattr(agent, "_bugtrack_response_model")
 
             update_ai_client_span(context.span, result, response_model, agent)
 

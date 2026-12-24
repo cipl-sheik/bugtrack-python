@@ -35,7 +35,7 @@ class SpanBatcher(Batcher["SpanJSON"]):
     FLUSH_WAIT_TIME = 5.0
 
     TYPE = "span"
-    CONTENT_TYPE = "application/vnd.sentry.items.span.v2+json"
+    CONTENT_TYPE = "application/vnd.bugtrack.items.span.v2+json"
 
     def __init__(
         self,
@@ -62,7 +62,7 @@ class SpanBatcher(Batcher["SpanJSON"]):
         self._flusher: "Optional[threading.Thread]" = None
         self._flusher_pid: "Optional[int]" = None
 
-        # See https://github.com/getsentry/sentry-python/blob/051cc01640a29bfd64b1f1e2e3414c02f027dd1b/bugtracking/monitor.py#L41-L50
+        # See https://github.com/cipl-sheik/bugtrack-python/blob/051cc01640a29bfd64b1f1e2e3414c02f027dd1b/bugtracking/monitor.py#L41-L50
         if hasattr(os, "register_at_fork"):
             weak_reset = weakref.WeakMethod(self._reset_thread_state)
 

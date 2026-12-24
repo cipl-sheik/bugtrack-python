@@ -1,7 +1,7 @@
 import sys
 from functools import wraps
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import DidNotEnable
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 TContext = TypeVar("TContext")
 
 
-class _SentryRunHooks(RunHooks[TContext]):
+class _AppRadarRunHooks(RunHooks[TContext]):
     """
     Responsible for creating and managing Execute Tool spans. These spans are
     stored on the ToolContext reference that is shared between `on_tool_start()`
@@ -52,7 +52,7 @@ class _SentryRunHooks(RunHooks[TContext]):
 
         span = execute_tool_span(tool, agent)
         span.__enter__()
-        context._sentry_execute_tool_span = span
+        context._bugtrack_execute_tool_span = span
 
         client = bugtracking.get_client()
         if not client.options["data_collection"]["gen_ai"]["inputs"]:
@@ -70,9 +70,9 @@ class _SentryRunHooks(RunHooks[TContext]):
         if not isinstance(tool, FunctionTool):
             return
 
-        span = getattr(context, "_sentry_execute_tool_span", None)
+        span = getattr(context, "_bugtrack_execute_tool_span", None)
         if span is not None:
-            del context._sentry_execute_tool_span
+            del context._bugtrack_execute_tool_span
             update_execute_tool_span(span, agent, tool, result)
             span.__exit__(None, None, None)
 
@@ -83,21 +83,21 @@ def _patch_run_hooks(hooks: "RunHooks[TContext]") -> None:
     a RunHooks instance, as only one instance can be passed to `AgentRunner.run()`
     and `AgentRunner.run_streamed()` functions.
     """
-    is_already_patched = getattr(hooks, "_sentry_is_patched", False)
+    is_already_patched = getattr(hooks, "_bugtrack_is_patched", False)
     if is_already_patched:
         return
 
     original_on_tool_start = hooks.on_tool_start
     original_on_tool_end = hooks.on_tool_end
 
-    sentry_hooks = _SentryRunHooks()  # type: ignore[var-annotated]
+    bugtrack_hooks = _AppRadarRunHooks()  # type: ignore[var-annotated]
 
     @wraps(original_on_tool_start)
     async def on_tool_start(
         context: "ToolContext[TContext]", agent: "Agent[TContext]", tool: "Tool"
     ) -> None:
         with capture_internal_exceptions():
-            await sentry_hooks.on_tool_start(context, agent, tool)
+            await bugtrack_hooks.on_tool_start(context, agent, tool)
         await original_on_tool_start(context, agent, tool)
 
     @wraps(original_on_tool_end)
@@ -108,10 +108,10 @@ def _patch_run_hooks(hooks: "RunHooks[TContext]") -> None:
         result: "object",
     ) -> None:
         with capture_internal_exceptions():
-            await sentry_hooks.on_tool_end(context, agent, tool, result)
+            await bugtrack_hooks.on_tool_end(context, agent, tool, result)
         await original_on_tool_end(context, agent, tool, result)
 
-    hooks._sentry_is_patched = True  # type: ignore[attr-defined]
+    hooks._bugtrack_is_patched = True  # type: ignore[attr-defined]
     hooks.on_tool_start = on_tool_start  # type: ignore[method-assign]
     hooks.on_tool_end = on_tool_end  # type: ignore[method-assign]
 
@@ -133,7 +133,7 @@ def _create_run_wrapper(
         if hooks is not None:
             _patch_run_hooks(hooks=hooks)
         else:
-            kwargs["hooks"] = _SentryRunHooks()
+            kwargs["hooks"] = _AppRadarRunHooks()
 
         # Isolate each workflow so that when agents are run in asyncio tasks they
         # don't touch each other's scopes
@@ -147,7 +147,7 @@ def _create_run_wrapper(
             # Set conversation ID on workflow span early so it's captured even on errors
             conversation_id = kwargs.get("conversation_id")
             if conversation_id:
-                agent._sentry_conversation_id = conversation_id
+                agent._bugtrack_conversation_id = conversation_id
 
             if "starting_agent" in kwargs:
                 kwargs["starting_agent"] = agent
@@ -164,7 +164,7 @@ def _create_run_wrapper(
                     context_wrapper = getattr(exc.run_data, "context_wrapper", None)
                     if context_wrapper is not None:
                         invoke_agent_span = getattr(
-                            context_wrapper, "_sentry_agent_span", None
+                            context_wrapper, "_bugtrack_agent_span", None
                         )
 
                         if (
@@ -177,7 +177,7 @@ def _create_run_wrapper(
                             )
 
                             invoke_agent_span.__exit__(*exc_info)
-                            delattr(context_wrapper, "_sentry_agent_span")
+                            delattr(context_wrapper, "_bugtrack_agent_span")
                 reraise(*exc_info)
             except Exception as exc:
                 exc_info = sys.exc_info()
@@ -189,7 +189,7 @@ def _create_run_wrapper(
                 reraise(*exc_info)
 
             invoke_agent_span = getattr(
-                run_result.context_wrapper, "_sentry_agent_span", None
+                run_result.context_wrapper, "_bugtrack_agent_span", None
             )
             if not invoke_agent_span:
                 return run_result
@@ -200,7 +200,7 @@ def _create_run_wrapper(
             )
 
             invoke_agent_span.__exit__(None, None, None)
-            delattr(run_result.context_wrapper, "_sentry_agent_span")
+            delattr(run_result.context_wrapper, "_bugtrack_agent_span")
             return run_result
 
     return wrapper
@@ -224,19 +224,19 @@ def _create_run_streamed_wrapper(
         # Capture conversation_id from kwargs if provided
         conversation_id = kwargs.get("conversation_id")
         if conversation_id:
-            agent._sentry_conversation_id = conversation_id
+            agent._bugtrack_conversation_id = conversation_id
 
         if "starting_agent" in kwargs:
             kwargs["starting_agent"] = agent
         else:
             args = (agent, *args[1:])
 
-        sentry_hooks = _SentryRunHooks()  # type: ignore[var-annotated]
+        bugtrack_hooks = _AppRadarRunHooks()  # type: ignore[var-annotated]
         hooks = kwargs.get("hooks")
         if hooks is not None:
             _patch_run_hooks(hooks=hooks)
         else:
-            kwargs["hooks"] = sentry_hooks
+            kwargs["hooks"] = bugtrack_hooks
 
         try:
             # Call original function to get RunResultStreaming

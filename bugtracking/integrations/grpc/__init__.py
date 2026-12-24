@@ -14,10 +14,10 @@ try:
     from grpc.aio import Server as AsyncServer
 
     from .aio.client import (
-        SentryUnaryStreamClientInterceptor as AsyncUnaryStreamClientIntercetor,
+        UnaryStreamClientInterceptor as AsyncUnaryStreamClientIntercetor,
     )
     from .aio.client import (
-        SentryUnaryUnaryClientInterceptor as AsyncUnaryUnaryClientInterceptor,
+        UnaryUnaryClientInterceptor as AsyncUnaryUnaryClientInterceptor,
     )
     from .aio.server import ServerInterceptor as AsyncServerInterceptor
 except ImportError:
@@ -109,11 +109,11 @@ def _wrap_channel_async(
         interceptors: "Optional[Sequence[grpc.aio.ClientInterceptor]]" = None,
         **kwargs: "P.kwargs",
     ) -> "Channel":
-        sentry_interceptors = [
+        bugtrack_interceptors = [
             AsyncUnaryUnaryClientInterceptor(),
             AsyncUnaryStreamClientIntercetor(),
         ]
-        interceptors = [*sentry_interceptors, *(interceptors or [])]
+        interceptors = [*bugtrack_interceptors, *(interceptors or [])]
         return func(*args, interceptors=interceptors, **kwargs)  # type: ignore
 
     return patched_channel  # type: ignore
@@ -157,7 +157,7 @@ def _wrap_async_server(func: "Callable[P, AsyncServer]") -> "Callable[P, AsyncSe
 
         try:
             # We prefer interceptors as a list because of compatibility with
-            # opentelemetry https://github.com/getsentry/sentry-python/issues/4389
+            # opentelemetry https://github.com/cipl-sheik/bugtrack-python/issues/4389
             # However, prior to grpc 1.42.0, only tuples were accepted, so we
             # have no choice there.
             if GRPC_VERSION is not None and GRPC_VERSION < (1, 42, 0):

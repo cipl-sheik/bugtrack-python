@@ -41,12 +41,12 @@ def _make_request_event_processor(
     start_time = datetime.now(timezone.utc)
 
     def event_processor(
-        sentry_event: "Event", hint: "Hint", start_time: "datetime" = start_time
+        bugtrack_event: "Event", hint: "Hint", start_time: "datetime" = start_time
     ) -> "Optional[Event]":
         remaining_time_in_milis = aws_context.get_remaining_time_in_millis()
         exec_duration = configured_timeout - remaining_time_in_milis
 
-        extra = sentry_event.setdefault("extra", {})
+        extra = bugtrack_event.setdefault("extra", {})
         extra["lambda"] = {
             "function_name": aws_context.function_name,
             "function_version": aws_context.function_version,
@@ -62,7 +62,7 @@ def _make_request_event_processor(
             "log_stream": aws_context.log_stream_name,
         }
 
-        request = sentry_event.get("request", {})
+        request = bugtrack_event.get("request", {})
 
         if "httpMethod" in aws_event:
             request["method"] = aws_event["httpMethod"]
@@ -88,7 +88,7 @@ def _make_request_event_processor(
         if data_collection["user_info"]:
             extracted_user = _get_user_from_event(aws_event)
             if extracted_user:
-                user_info = sentry_event.setdefault("user", {})
+                user_info = bugtrack_event.setdefault("user", {})
                 for key, value in extracted_user.items():
                     user_info.setdefault(key, value)
 
@@ -100,9 +100,9 @@ def _make_request_event_processor(
             # event. Meaning every body is unstructured to us.
             request["data"] = AnnotatedValue.removed_because_raw_data()
 
-        sentry_event["request"] = deepcopy(request)
+        bugtrack_event["request"] = deepcopy(request)
 
-        return sentry_event
+        return bugtrack_event
 
     return event_processor
 

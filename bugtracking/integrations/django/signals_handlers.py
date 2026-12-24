@@ -2,7 +2,7 @@ from functools import wraps
 from typing import TYPE_CHECKING
 
 from django.dispatch import Signal
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -48,7 +48,7 @@ def patch_signals() -> None:
 
     old_live_receivers = Signal._live_receivers
 
-    def _sentry_live_receivers(
+    def _bugtrack_live_receivers(
         self: "Signal", sender: "Any"
     ) -> "Union[tuple[list[Callable[..., Any]], list[Callable[..., Any]]], list[Callable[..., Any]]]":
         if DJANGO_VERSION >= (5, 0):
@@ -57,7 +57,7 @@ def patch_signals() -> None:
             sync_receivers = old_live_receivers(self, sender)
             async_receivers = []
 
-        def sentry_sync_receiver_wrapper(
+        def bugtrack_sync_receiver_wrapper(
             receiver: "Callable[..., Any]",
         ) -> "Callable[..., Any]":
             @wraps(receiver)
@@ -70,8 +70,8 @@ def patch_signals() -> None:
                 with bugtracking.start_span(
                     name=signal_name,
                     attributes={
-                        ATTRIBUTE.SENTRY_OP: OP.FUNCTION,
-                        ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                        ATTRIBUTE.BUGTRACK_OP: OP.FUNCTION,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
                         ATTRIBUTE.CODE_FUNCTION_NAME: signal_name,
                     },
                 ):
@@ -86,11 +86,11 @@ def patch_signals() -> None:
             and self not in integration.signals_denylist
         ):
             for idx, receiver in enumerate(sync_receivers):
-                sync_receivers[idx] = sentry_sync_receiver_wrapper(receiver)
+                sync_receivers[idx] = bugtrack_sync_receiver_wrapper(receiver)
 
         if DJANGO_VERSION >= (5, 0):
             return sync_receivers, async_receivers
         else:
             return sync_receivers
 
-    Signal._live_receivers = _sentry_live_receivers
+    Signal._live_receivers = _bugtrack_live_receivers

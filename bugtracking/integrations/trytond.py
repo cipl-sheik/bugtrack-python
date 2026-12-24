@@ -1,7 +1,7 @@
 import bugtracking
 from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
 from bugtracking.integrations.logging import ignore_logger_for_events
-from bugtracking.integrations.wsgi import SentryWsgiMiddleware
+from bugtracking.integrations.wsgi import WsgiMiddleware
 from bugtracking.utils import (
     ensure_integration_enabled,
     event_from_exception,
@@ -29,7 +29,7 @@ class TrytondWSGIIntegration(Integration):
 
         ignore_logger_for_events("trytond.wsgi")
 
-        app.wsgi_app = SentryWsgiMiddleware(
+        app.wsgi_app = WsgiMiddleware(
             app.wsgi_app,
             span_origin=TrytondWSGIIntegration.origin,
         )

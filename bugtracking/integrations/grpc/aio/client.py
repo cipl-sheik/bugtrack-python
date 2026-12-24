@@ -1,6 +1,6 @@
 from typing import Any, AsyncIterable, Callable, Union
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -42,7 +42,7 @@ class ClientInterceptor:
         return client_call_details
 
 
-class SentryUnaryUnaryClientInterceptor(ClientInterceptor, UnaryUnaryClientInterceptor):  # type: ignore
+class UnaryUnaryClientInterceptor(ClientInterceptor, UnaryUnaryClientInterceptor):  # type: ignore
     async def intercept_unary_unary(
         self,
         continuation: "Callable[[ClientCallDetails, Message], UnaryUnaryCall]",
@@ -60,8 +60,8 @@ class SentryUnaryUnaryClientInterceptor(ClientInterceptor, UnaryUnaryClientInter
         with bugtracking.start_span(
             name="unary unary call to %s" % method.decode(),
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GRPC_CLIENT,
-                ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GRPC_CLIENT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
                 ATTRIBUTE.RPC_METHOD: method.decode(),
             },
         ) as span:
@@ -76,7 +76,7 @@ class SentryUnaryUnaryClientInterceptor(ClientInterceptor, UnaryUnaryClientInter
             return response
 
 
-class SentryUnaryStreamClientInterceptor(
+class UnaryStreamClientInterceptor(
     ClientInterceptor,
     UnaryStreamClientInterceptor,  # type: ignore
 ):
@@ -97,8 +97,8 @@ class SentryUnaryStreamClientInterceptor(
         with bugtracking.start_span(
             name="unary stream call to %s" % method.decode(),
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.GRPC_CLIENT,
-                ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+                ATTRIBUTE.BUGTRACK_OP: OP.GRPC_CLIENT,
+                ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
                 ATTRIBUTE.RPC_METHOD: method.decode(),
             },
         ):

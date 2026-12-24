@@ -54,7 +54,7 @@ def _patch_graphql() -> None:
     old_handle_query_result = ariadne_graphql.handle_query_result
 
     @ensure_integration_enabled(AriadneIntegration, old_parse_query)
-    def _sentry_patched_parse_query(
+    def _bugtrack_patched_parse_query(
         context_value: "Optional[Any]",
         query_parser: "Optional[QueryParser]",
         data: "Any",
@@ -66,7 +66,7 @@ def _patch_graphql() -> None:
         return result
 
     @ensure_integration_enabled(AriadneIntegration, old_handle_errors)
-    def _sentry_patched_handle_graphql_errors(
+    def _bugtrack_patched_handle_graphql_errors(
         errors: "List[GraphQLError]", *args: "Any", **kwargs: "Any"
     ) -> "GraphQLResult":
         result = old_handle_errors(errors, *args, **kwargs)
@@ -90,7 +90,7 @@ def _patch_graphql() -> None:
         return result
 
     @ensure_integration_enabled(AriadneIntegration, old_handle_query_result)
-    def _sentry_patched_handle_query_result(
+    def _bugtrack_patched_handle_query_result(
         result: "Any", *args: "Any", **kwargs: "Any"
     ) -> "GraphQLResult":
         query_result = old_handle_query_result(result, *args, **kwargs)
@@ -113,9 +113,9 @@ def _patch_graphql() -> None:
 
         return query_result
 
-    ariadne_graphql.parse_query = _sentry_patched_parse_query  # type: ignore
-    ariadne_graphql.handle_graphql_errors = _sentry_patched_handle_graphql_errors  # type: ignore
-    ariadne_graphql.handle_query_result = _sentry_patched_handle_query_result  # type: ignore
+    ariadne_graphql.parse_query = _bugtrack_patched_parse_query  # type: ignore
+    ariadne_graphql.handle_graphql_errors = _bugtrack_patched_handle_graphql_errors  # type: ignore
+    ariadne_graphql.handle_query_result = _bugtrack_patched_handle_query_result  # type: ignore
 
 
 def _make_request_event_processor(data: "GraphQLSchema") -> "EventProcessor":

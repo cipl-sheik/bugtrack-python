@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -20,8 +20,8 @@ def execute_tool_span(
     return bugtracking.start_span(
         name=f"execute_tool {tool.name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.GEN_AI_EXECUTE_TOOL,
-            ATTRIBUTE.SENTRY_ORIGIN: SPAN_ORIGIN,
+            ATTRIBUTE.BUGTRACK_OP: OP.GEN_AI_EXECUTE_TOOL,
+            ATTRIBUTE.BUGTRACK_ORIGIN: SPAN_ORIGIN,
             ATTRIBUTE.GEN_AI_OPERATION_NAME: "execute_tool",
             ATTRIBUTE.GEN_AI_TOOL_NAME: tool.name,
             ATTRIBUTE.GEN_AI_TOOL_DESCRIPTION: tool.description,
@@ -48,6 +48,6 @@ def update_execute_tool_span(
         span.set_attribute(ATTRIBUTE.GEN_AI_TOOL_CALL_RESULT, result)
 
     # Add conversation ID from agent
-    conv_id = getattr(agent, "_sentry_conversation_id", None)
+    conv_id = getattr(agent, "_bugtrack_conversation_id", None)
     if conv_id:
         span.set_attribute(ATTRIBUTE.GEN_AI_CONVERSATION_ID, conv_id)

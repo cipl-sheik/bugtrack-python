@@ -1,7 +1,7 @@
 import functools
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import (
@@ -11,7 +11,7 @@ from bugtracking.integrations import (
     _check_minimum_version,
 )
 from bugtracking.integrations._wsgi_common import RequestExtractor
-from bugtracking.integrations.wsgi import SentryWsgiMiddleware
+from bugtracking.integrations.wsgi import WsgiMiddleware
 from bugtracking.traces import SegmentNameSource
 from bugtracking.utils import (
     capture_internal_exceptions,
@@ -63,7 +63,7 @@ class BottleIntegration(Integration):
 
         # Bottle's Route.__repr__ might lead to a never-terminating while True
         # loop when attach_stacktrace=True.
-        def _sentry_route_repr(self: "Route") -> str:
+        def _bugtrack_route_repr(self: "Route") -> str:
             cb = self.callback
             return "<%s %s -> %s:%s>" % (
                 self.method,
@@ -72,22 +72,22 @@ class BottleIntegration(Integration):
                 getattr(cb, "__name__", "?"),
             )
 
-        Route.__sentry_repr__ = _sentry_route_repr
+        Route.__bugtrack_repr__ = _bugtrack_route_repr
 
         old_app = Bottle.__call__
 
         @ensure_integration_enabled(BottleIntegration, old_app)
-        def sentry_patched_wsgi_app(
+        def bugtrack_patched_wsgi_app(
             self: "Any", environ: "Dict[str, str]", start_response: "Callable[..., Any]"
         ) -> "_ScopedResponse":
-            middleware = SentryWsgiMiddleware(
+            middleware = WsgiMiddleware(
                 lambda *a, **kw: old_app(self, *a, **kw),
                 span_origin=BottleIntegration.origin,
             )
 
             return middleware(environ, start_response)
 
-        Bottle.__call__ = sentry_patched_wsgi_app
+        Bottle.__call__ = bugtrack_patched_wsgi_app
 
         old_handle = Bottle._handle
 

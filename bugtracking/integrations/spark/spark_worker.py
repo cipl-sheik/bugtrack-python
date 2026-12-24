@@ -24,7 +24,7 @@ class SparkWorkerIntegration(Integration):
     def setup_once() -> None:
         import pyspark.daemon as original_daemon  # noqa: PLC0415
 
-        original_daemon.worker_main = _sentry_worker_main
+        original_daemon.worker_main = _bugtrack_worker_main
 
 
 def _capture_exception(exc_info: "ExcInfo") -> None:
@@ -80,13 +80,13 @@ def _tag_task_context() -> None:
             event["tags"].setdefault("taskAttemptId", str(task_context.taskAttemptId()))
 
             if task_context._localProperties:
-                if "sentry_app_name" in task_context._localProperties:
+                if "bugtrack_app_name" in task_context._localProperties:
                     event["tags"].setdefault(
-                        "app_name", task_context._localProperties["sentry_app_name"]
+                        "app_name", task_context._localProperties["bugtrack_app_name"]
                     )
                     event["tags"].setdefault(
                         "application_id",
-                        task_context._localProperties["sentry_application_id"],
+                        task_context._localProperties["bugtrack_application_id"],
                     )
 
                 if "callSite.short" in task_context._localProperties:
@@ -97,7 +97,7 @@ def _tag_task_context() -> None:
         return event
 
 
-def _sentry_worker_main(*args: "Optional[Any]", **kwargs: "Optional[Any]") -> None:
+def _bugtrack_worker_main(*args: "Optional[Any]", **kwargs: "Optional[Any]") -> None:
     import pyspark.worker as original_worker  # noqa: PLC0415
 
     try:

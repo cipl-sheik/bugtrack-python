@@ -1,5 +1,5 @@
 """
-Sentry integration for MCP (Model Context Protocol) servers.
+AppRadar integration for MCP (Model Context Protocol) servers.
 
 This integration instruments MCP servers to create spans for tool, prompt,
 and resource handler execution, and captures errors that occur during execution.
@@ -12,7 +12,7 @@ from contextlib import contextmanager, nullcontext
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -215,8 +215,8 @@ async def _instrument_tool_call(
     with _active_http_scopes(ctx=ctx), bugtracking.start_span(
         name=f"tools/call {handler_name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.MCP_SERVER,
-            ATTRIBUTE.SENTRY_ORIGIN: MCPIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.MCP_SERVER,
+            ATTRIBUTE.BUGTRACK_ORIGIN: MCPIntegration.origin,
         },
     ) as span:
         # Set input span data
@@ -291,8 +291,8 @@ async def _instrument_prompt_get(
     with _active_http_scopes(ctx=ctx), bugtracking.start_span(
         name=f"prompts/get {handler_name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.MCP_SERVER,
-            ATTRIBUTE.SENTRY_ORIGIN: MCPIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.MCP_SERVER,
+            ATTRIBUTE.BUGTRACK_ORIGIN: MCPIntegration.origin,
         },
     ) as span:
         # Set input span data
@@ -390,8 +390,8 @@ async def _instrument_resource_read(
     with _active_http_scopes(ctx=ctx), bugtracking.start_span(
         name=f"resources/read {handler_name}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: OP.MCP_SERVER,
-            ATTRIBUTE.SENTRY_ORIGIN: MCPIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.MCP_SERVER,
+            ATTRIBUTE.BUGTRACK_ORIGIN: MCPIntegration.origin,
         },
     ) as span:
         # Set input span data
@@ -423,7 +423,7 @@ async def _instrument_resource_read(
     return result
 
 
-async def _sentry_middleware(
+async def _bugtrack_middleware(
     ctx: "ServerRequestContext[Any, Any]", call_next: "CallNext"
 ) -> "HandlerResult":
     if ctx.method == "tools/call":
@@ -451,7 +451,7 @@ def _patch_lowlevel_server() -> None:
     @wraps(original_init)
     def patched_init(self: "Server", *args: "Any", **kwargs: "Any") -> None:
         original_init(self, *args, **kwargs)
-        self.middleware.append(_sentry_middleware)
+        self.middleware.append(_bugtrack_middleware)
 
     Server.__init__ = patched_init  # type: ignore[method-assign]
 

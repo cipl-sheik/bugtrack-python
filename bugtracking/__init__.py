@@ -60,9 +60,9 @@ __all__ = [  # noqa
 
 def __getattr__(name: str) -> "object":
     if name == "ASGIMiddleware":
-        from bugtracking.integrations.asgi import SentryAsgiMiddleware
+        from bugtracking.integrations.asgi import AsgiMiddleware
 
-        return SentryAsgiMiddleware
+        return AsgiMiddleware
     raise AttributeError("module 'bugtracking' has no attribute %r" % (name,))
 
 # Initialize the debug support after everything is loaded

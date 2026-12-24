@@ -1,7 +1,7 @@
 """
 An ASGI middleware.
 
-Based on Tom Christie's `sentry-asgi <https://github.com/encode/sentry-asgi>`.
+Based on Tom Christie's `bugtrack-asgi <https://github.com/encode/bugtrack-asgi>`.
 """
 
 import inspect
@@ -12,7 +12,7 @@ from copy import deepcopy
 from functools import partial
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
 
 _asgi_middleware_applied: "ContextVar[bool]" = ContextVar(
-    "sentry_asgi_middleware_applied"
+    "bugtrack_asgi_middleware_applied"
 )
 
 _DEFAULT_TRANSACTION_NAME = "generic ASGI request"
@@ -86,7 +86,7 @@ def _looks_like_asgi3(app: "Any") -> bool:
         return iscoroutinefunction(call)
 
 
-class SentryAsgiMiddleware:
+class AsgiMiddleware:
     __slots__ = (
         "app",
         "__call__",
@@ -106,7 +106,7 @@ class SentryAsgiMiddleware:
         root_path_in_path: "_RootPathInPath" = _RootPathInPath.EXCLUDED,
     ) -> None:
         """
-        Instrument an ASGI application with Sentry. Provides HTTP/websocket
+        Instrument an ASGI application with AppRadar. Provides HTTP/websocket
         data to sent events and basic handling for exceptions bubbling up
         through the middleware.
 
@@ -116,9 +116,9 @@ class SentryAsgiMiddleware:
         )
         if asgi_middleware_while_using_starlette_or_fastapi:
             logger.warning(
-                "The Sentry Python SDK can now automatically support ASGI frameworks like Starlette and FastAPI. "
-                "Please remove 'SentryAsgiMiddleware' from your project. "
-                "See https://docs.sentry.io/platforms/python/guides/asgi/ for more information."
+                "This package automatically supports ASGI frameworks like Starlette and FastAPI. "
+                "Please remove 'AsgiMiddleware' from your project. "
+                "No extra middleware is required."
             )
 
         self.mechanism_type = mechanism_type
@@ -181,16 +181,16 @@ class SentryAsgiMiddleware:
 
         _asgi_middleware_applied.set(True)
         try:
-            with bugtracking.isolation_scope() as sentry_scope:
-                with track_session(sentry_scope, session_mode="request"):
-                    sentry_scope.clear_breadcrumbs()
-                    sentry_scope._name = "asgi"
+            with bugtracking.isolation_scope() as bugtrack_scope:
+                with track_session(bugtrack_scope, session_mode="request"):
+                    bugtrack_scope.clear_breadcrumbs()
+                    bugtrack_scope._name = "asgi"
                     processor = partial(self.event_processor, asgi_scope=scope)
-                    sentry_scope.add_event_processor(processor)
+                    bugtrack_scope.add_event_processor(processor)
 
                     headers = _get_headers(scope)
-                    sentry_scope.set_attribute(
-                        ATTRIBUTE.SENTRY_IS_LOCALHOST,
+                    bugtrack_scope.set_attribute(
+                        ATTRIBUTE.BUGTRACK_IS_LOCALHOST,
                         _is_localhost(
                             client_ip=_get_ip(scope),
                             url_host=scope.get("server")[0]
@@ -202,7 +202,7 @@ class SentryAsgiMiddleware:
                     )
 
                     if headers.get("user-agent"):
-                        sentry_scope.set_attribute(
+                        bugtrack_scope.set_attribute(
                             ATTRIBUTE.USER_AGENT_ORIGINAL, headers["user-agent"]
                         )
 
@@ -224,10 +224,10 @@ class SentryAsgiMiddleware:
                     span: "Optional[ContextManager[Optional[Span]]]" = None
                     attributes: "Attributes" = {
                         **request_attributes,
-                        ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: getattr(
+                        ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: getattr(
                             transaction_source, "value", transaction_source
                         ),
-                        ATTRIBUTE.SENTRY_ORIGIN: self.span_origin,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: self.span_origin,
                         ATTRIBUTE.NETWORK_PROTOCOL_NAME: ty,
                     }
 
@@ -235,7 +235,7 @@ class SentryAsgiMiddleware:
                     if ip:
                         client_options = bugtracking.get_client().options
                         if client_options["data_collection"]["user_info"]:
-                            sentry_scope.set_attribute(ATTRIBUTE.USER_IP_ADDRESS, ip)
+                            bugtrack_scope.set_attribute(ATTRIBUTE.USER_IP_ADDRESS, ip)
 
                     if ty in ("http", "websocket"):
                         if ty == "websocket" or method in self.http_methods_to_capture:
@@ -243,30 +243,30 @@ class SentryAsgiMiddleware:
 
                             Scope.set_custom_sampling_context({"asgi_scope": scope})
 
-                            attributes[ATTRIBUTE.SENTRY_OP] = f"{ty}.server"
+                            attributes[ATTRIBUTE.BUGTRACK_OP] = f"{ty}.server"
                             span = bugtracking.start_span(
                                 name=transaction_name,
                                 attributes=attributes,
                                 parent_span=None,
                             )
-                            sentry_scope.get_current_scope()._server_segment_span = span
+                            bugtrack_scope.get_current_scope()._server_segment_span = span
                     else:
                         bugtracking.new_trace()
 
                         Scope.set_custom_sampling_context({"asgi_scope": scope})
 
-                        attributes[ATTRIBUTE.SENTRY_OP] = OP.HTTP_SERVER
+                        attributes[ATTRIBUTE.BUGTRACK_OP] = OP.HTTP_SERVER
                         span = bugtracking.start_span(
                             name=transaction_name,
                             attributes=attributes,
                             parent_span=None,
                         )
-                        sentry_scope.get_current_scope()._server_segment_span = span
+                        bugtrack_scope.get_current_scope()._server_segment_span = span
 
                     with span or nullcontext() as span:
                         try:
 
-                            async def _sentry_wrapped_send(
+                            async def _bugtrack_wrapped_send(
                                 event: "Dict[str, Any]",
                             ) -> "Any":
                                 if span is not None:
@@ -287,11 +287,11 @@ class SentryAsgiMiddleware:
 
                             if asgi_version == 2:
                                 return await self.app(scope)(
-                                    receive, _sentry_wrapped_send
+                                    receive, _bugtrack_wrapped_send
                                 )
                             else:
                                 return await self.app(
-                                    scope, receive, _sentry_wrapped_send
+                                    scope, receive, _bugtrack_wrapped_send
                                 )
 
                         except Exception as exc:
@@ -306,7 +306,7 @@ class SentryAsgiMiddleware:
                                     span is not None
                                     and span.name != _DEFAULT_TRANSACTION_NAME
                                     and span.get_attributes().get(
-                                        ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE
+                                        ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE
                                     )
                                     in [
                                         SegmentNameSource.COMPONENT.value,
@@ -321,7 +321,7 @@ class SentryAsgiMiddleware:
                                         )
                                         span.name = name
                                         span.set_attribute(
-                                            ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE,
+                                            ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE,
                                             source,
                                         )
         finally:
@@ -363,12 +363,12 @@ class SentryAsgiMiddleware:
     # for that.
 
     def _get_segment_name_and_source(
-        self: "SentryAsgiMiddleware", asgi_scope: "Any"
+        self: "AsgiMiddleware", asgi_scope: "Any"
     ) -> "Tuple[str, str]":
         name = None
         source = SegmentNameSource.ROUTE
 
-        # FastAPI includes the route object in the scope to let Sentry extract the
+        # FastAPI includes the route object in the scope to let AppRadar extract the
         # path from it for the transaction name
         route = asgi_scope.get("route")
         if route:

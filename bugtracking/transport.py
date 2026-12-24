@@ -56,7 +56,7 @@ from bugtracking.utils import (
     capture_internal_exceptions,
     deprecation_warning,
     logger,
-    mark_sentry_task_internal,
+    mark_bugtrack_task_internal,
 )
 from bugtracking.worker import AsyncWorker, BackgroundWorker, Worker
 
@@ -113,7 +113,7 @@ def _get_httpcore_header_value(response: "Any", header: str) -> "Optional[str]":
 class Transport(ABC):
     """Baseclass for all transports.
 
-    A transport is used to send an event to sentry.
+    A transport is used to send an event to bugtrack.
     """
 
     parsed_dsn: "Optional[Dsn]" = None
@@ -128,11 +128,11 @@ class Transport(ABC):
     @abstractmethod
     def capture_envelope(self: "Self", envelope: "Envelope") -> None:
         """
-        Send an envelope to Sentry.
+        Send an envelope to AppRadar.
 
         Envelopes are a data container format that can hold any type of data
-        submitted to Sentry. We use it to send all event data (including errors,
-        transactions, crons check-ins, etc.) to Sentry.
+        submitted to AppRadar. We use it to send all event data (including errors,
+        transactions, crons check-ins, etc.) to AppRadar.
         """
         pass
 
@@ -293,9 +293,9 @@ class HttpTransportCore(Transport):
     ) -> None:
         # new sentries with more rate limit insights.  We honor this header
         # no matter of the status code to update our internal rate limits.
-        header = self._get_header_value(response, "x-sentry-rate-limits")
+        header = self._get_header_value(response, "x-bugtrack-rate-limits")
         if header:
-            logger.warning("Rate-limited via x-sentry-rate-limits")
+            logger.warning("Rate-limited via x-bugtrack-rate-limits")
             for category, until in _parse_rate_limits(header):
                 self._disabled_until[category] = max(
                     until, self._disabled_until.get(category, until)
@@ -354,7 +354,7 @@ class HttpTransportCore(Transport):
             # Relay versions before 24.10.0 reject zstd. Switch to gzip, which every
             # Relay accepts. _send_envelope sees the change and resends.
             logger.warning(
-                "Sentry does not accept %s compression, switching to gzip",
+                "AppRadar does not accept %s compression, switching to gzip",
                 self._compression_algo,
             )
             self._compression_algo = "gzip"
@@ -639,7 +639,7 @@ class BaseHttpTransport(HttpTransportCore):
                 envelope=envelope,
             )
             if headers.get("Content-Encoding") != self._compression_algo:
-                # Sentry rejected the encoding and _handle_response switched to gzip.
+                # AppRadar rejected the encoding and _handle_response switched to gzip.
                 _, body = self._serialize_envelope(envelope)
                 headers["Content-Encoding"] = "gzip"
                 self._send_request(
@@ -813,7 +813,7 @@ class AsyncHttpTransport(HttpTransportCore):
         if not ASYNC_TRANSPORT_AVAILABLE:
             raise RuntimeError(
                 "AsyncHttpTransport requires httpcore[asyncio]. "
-                "Install it with: pip install sentry-sdk[asyncio]"
+                "Install it with: pip install ciplnew-bugtracking[asyncio]"
             )
         super().__init__(options)
         # Requires event loop at init time
@@ -838,7 +838,7 @@ class AsyncHttpTransport(HttpTransportCore):
                 envelope=envelope,
             )
             if headers.get("Content-Encoding") != self._compression_algo:
-                # Sentry rejected the encoding and _handle_response switched to gzip.
+                # AppRadar rejected the encoding and _handle_response switched to gzip.
                 _, body = self._serialize_envelope(envelope)
                 headers["Content-Encoding"] = "gzip"
                 await self._send_request(
@@ -972,7 +972,7 @@ class AsyncHttpTransport(HttpTransportCore):
         self._worker.kill()
         try:
             # Return the pool cleanup task so caller can await it if needed
-            with mark_sentry_task_internal():
+            with mark_bugtrack_task_internal():
                 return self.loop.create_task(self._pool.aclose())  # type: ignore[union-attr,unused-ignore]
         except RuntimeError:
             logger.warning("Event loop not running, aborting kill.")
@@ -1083,7 +1083,7 @@ class _EnvelopePrinterTransport(Transport):
 
     def capture_envelope(self, envelope: "Envelope") -> None:
         try:
-            self.envelope_logger.info("--- Sentry Envelope ---")
+            self.envelope_logger.info("--- AppRadar Envelope ---")
             self.envelope_logger.info(
                 "Headers: %s", json.dumps(envelope.headers, indent=2, default=str)
             )
@@ -1187,7 +1187,7 @@ def make_transport(options: "Dict[str, Any]") -> "Optional[Transport]":
         transport = transport_cls(options)
 
     if transport is not None and os.environ.get(
-        "SENTRY_PRINT_ENVELOPES", ""
+        "BUGTRACK_PRINT_EVENTS", ""
     ).lower() in ("1", "true", "yes"):
         transport = _EnvelopePrinterTransport(transport)
 

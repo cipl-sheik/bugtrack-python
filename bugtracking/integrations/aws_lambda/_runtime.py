@@ -23,28 +23,28 @@ def _wrap_init_error(init_error: "F") -> "F":
     from bugtracking.integrations.aws_lambda import AwsLambdaIntegration  # noqa: PLC0415
 
     @ensure_integration_enabled(AwsLambdaIntegration, init_error)
-    def sentry_init_error(*args: "Any", **kwargs: "Any") -> "Any":
+    def bugtrack_init_error(*args: "Any", **kwargs: "Any") -> "Any":
 
         with capture_internal_exceptions():
             bugtracking.get_isolation_scope().clear_breadcrumbs()
 
             exc_info = sys.exc_info()
             if exc_info and all(exc_info):
-                sentry_event, hint = event_from_exception(
+                bugtrack_event, hint = event_from_exception(
                     exc_info,
                     mechanism={"type": IDENTIFIER, "handled": False},
                 )
-                bugtracking.capture_event(sentry_event, hint=hint)
+                bugtracking.capture_event(bugtrack_event, hint=hint)
 
             else:
                 # Fall back to AWS lambdas JSON representation of the error
                 error_info = args[1]
                 if isinstance(error_info, str):
                     error_info = json.loads(error_info)
-                # convert error JSON into Sentry error event; not full fletched
+                # convert error JSON into AppRadar error event; not full fletched
                 # but better than nothing. Example of where AWS creates the error JSON:
                 # https://github.com/aws/aws-lambda-python-runtime-interface-client/blob/2.2.1/awslambdaric/bootstrap.py#L479
-                sentry_error_event: "Event" = {
+                bugtrack_error_event: "Event" = {
                     "level": "error",
                     "exception": {
                         "values": [
@@ -65,11 +65,11 @@ def _wrap_init_error(init_error: "F") -> "F":
                     },
                 }
 
-                bugtracking.capture_event(sentry_error_event)
+                bugtracking.capture_event(bugtrack_error_event)
 
         return init_error(*args, **kwargs)
 
-    return sentry_init_error  # type: ignore
+    return bugtrack_init_error  # type: ignore
 
 
 def _drain_queue() -> None:

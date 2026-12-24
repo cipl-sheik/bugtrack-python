@@ -41,7 +41,7 @@ class LaunchDarklyIntegration(Integration):
 class LaunchDarklyHook(Hook):
     @property
     def metadata(self) -> "Metadata":
-        return Metadata(name="sentry-flag-auditor")
+        return Metadata(name="bugtrack-flag-auditor")
 
     def after_evaluation(
         self,

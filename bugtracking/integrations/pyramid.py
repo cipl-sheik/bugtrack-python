@@ -3,12 +3,12 @@ import os
 import sys
 import weakref
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
 from bugtracking.integrations._wsgi_common import RequestExtractor
-from bugtracking.integrations.wsgi import SentryWsgiMiddleware
+from bugtracking.integrations.wsgi import WsgiMiddleware
 from bugtracking.traces import SegmentNameSource
 from bugtracking.utils import (
     capture_internal_exceptions,
@@ -51,7 +51,7 @@ class PyramidIntegration(Integration):
         old_call_view = router._call_view
 
         @functools.wraps(old_call_view)
-        def sentry_patched_call_view(
+        def bugtrack_patched_call_view(
             registry: "Any", request: "Request", *args: "Any", **kwargs: "Any"
         ) -> "Response":
             client = bugtracking.get_client()
@@ -91,12 +91,12 @@ class PyramidIntegration(Integration):
 
             return old_call_view(registry, request, *args, **kwargs)
 
-        router._call_view = sentry_patched_call_view
+        router._call_view = bugtrack_patched_call_view
 
         if hasattr(Request, "invoke_exception_view"):
             old_invoke_exception_view = Request.invoke_exception_view
 
-            def sentry_patched_invoke_exception_view(
+            def bugtrack_patched_invoke_exception_view(
                 self: "Request", *args: "Any", **kwargs: "Any"
             ) -> "Any":
                 rv = old_invoke_exception_view(self, *args, **kwargs)
@@ -112,15 +112,15 @@ class PyramidIntegration(Integration):
 
                 return rv
 
-            Request.invoke_exception_view = sentry_patched_invoke_exception_view
+            Request.invoke_exception_view = bugtrack_patched_invoke_exception_view
 
         old_wsgi_call = router.Router.__call__
 
         @ensure_integration_enabled(PyramidIntegration, old_wsgi_call)
-        def sentry_patched_wsgi_call(
+        def bugtrack_patched_wsgi_call(
             self: "Any", environ: "Dict[str, str]", start_response: "Callable[..., Any]"
         ) -> "_ScopedResponse":
-            def sentry_patched_inner_wsgi_call(
+            def bugtrack_patched_inner_wsgi_call(
                 environ: "Dict[str, Any]", start_response: "Callable[..., Any]"
             ) -> "Any":
                 try:
@@ -130,13 +130,13 @@ class PyramidIntegration(Integration):
                     _capture_exception(einfo)
                     reraise(*einfo)
 
-            middleware = SentryWsgiMiddleware(
-                sentry_patched_inner_wsgi_call,
+            middleware = WsgiMiddleware(
+                bugtrack_patched_inner_wsgi_call,
                 span_origin=PyramidIntegration.origin,
             )
             return middleware(environ, start_response)
 
-        router.Router.__call__ = sentry_patched_wsgi_call
+        router.Router.__call__ = bugtrack_patched_wsgi_call
 
 
 @ensure_integration_enabled(PyramidIntegration)

@@ -7,7 +7,7 @@ from functools import wraps
 from typing import TYPE_CHECKING
 
 from django import VERSION as DJANGO_VERSION
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -40,7 +40,7 @@ def patch_django_middlewares() -> None:
 
     old_import_string = base.import_string
 
-    def sentry_patched_import_string(dotted_path: str) -> "Any":
+    def bugtrack_patched_import_string(dotted_path: str) -> "Any":
         rv = old_import_string(dotted_path)
 
         if _import_string_should_wrap_middleware.get(None):
@@ -48,18 +48,18 @@ def patch_django_middlewares() -> None:
 
         return rv
 
-    base.import_string = sentry_patched_import_string
+    base.import_string = bugtrack_patched_import_string
 
     old_load_middleware = base.BaseHandler.load_middleware
 
-    def sentry_patched_load_middleware(*args: "Any", **kwargs: "Any") -> "Any":
+    def bugtrack_patched_load_middleware(*args: "Any", **kwargs: "Any") -> "Any":
         _import_string_should_wrap_middleware.set(True)
         try:
             return old_load_middleware(*args, **kwargs)
         finally:
             _import_string_should_wrap_middleware.set(False)
 
-    base.BaseHandler.load_middleware = sentry_patched_load_middleware
+    base.BaseHandler.load_middleware = bugtrack_patched_load_middleware
 
 
 def _wrap_middleware(middleware: "Any", middleware_name: str) -> "Any":
@@ -83,8 +83,8 @@ def _wrap_middleware(middleware: "Any", middleware_name: str) -> "Any":
         middleware_span = bugtracking.start_span(
             name=description,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.MIDDLEWARE,
-                ATTRIBUTE.SENTRY_ORIGIN: DjangoIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.MIDDLEWARE,
+                ATTRIBUTE.BUGTRACK_ORIGIN: DjangoIntegration.origin,
                 ATTRIBUTE.MIDDLEWARE_NAME: middleware_name,
             },
         )
@@ -101,7 +101,7 @@ def _wrap_middleware(middleware: "Any", middleware_name: str) -> "Any":
             # wrapped method continues to report as a coroutine function.
             if iscoroutinefunction is not None and iscoroutinefunction(old_method):
 
-                async def async_sentry_wrapped_method(
+                async def async_bugtrack_wrapped_method(
                     *args: "Any", **kwargs: "Any"
                 ) -> "Any":
                     middleware_span = _check_middleware_span(old_method)
@@ -112,11 +112,11 @@ def _wrap_middleware(middleware: "Any", middleware_name: str) -> "Any":
                     with middleware_span:
                         return await old_method(*args, **kwargs)
 
-                sentry_wrapped_method = async_sentry_wrapped_method
+                bugtrack_wrapped_method = async_bugtrack_wrapped_method
 
             else:
 
-                def sync_sentry_wrapped_method(*args: "Any", **kwargs: "Any") -> "Any":
+                def sync_bugtrack_wrapped_method(*args: "Any", **kwargs: "Any") -> "Any":
                     middleware_span = _check_middleware_span(old_method)
 
                     if middleware_span is None:
@@ -125,22 +125,22 @@ def _wrap_middleware(middleware: "Any", middleware_name: str) -> "Any":
                     with middleware_span:
                         return old_method(*args, **kwargs)
 
-                sentry_wrapped_method = sync_sentry_wrapped_method
+                bugtrack_wrapped_method = sync_bugtrack_wrapped_method
 
             try:
                 # fails for __call__ of function on Python 2 (see py2.7-django-1.11)
-                sentry_wrapped_method = wraps(old_method)(sentry_wrapped_method)
+                bugtrack_wrapped_method = wraps(old_method)(bugtrack_wrapped_method)
 
                 # Necessary for Django 3.1
-                sentry_wrapped_method.__self__ = old_method.__self__  # type: ignore
+                bugtrack_wrapped_method.__self__ = old_method.__self__  # type: ignore
             except Exception:
                 pass
 
-            return sentry_wrapped_method  # type: ignore
+            return bugtrack_wrapped_method  # type: ignore
 
         return old_method
 
-    class SentryWrappingMiddleware(
+    class WrappingMiddleware(
         _asgi_middleware_mixin_factory(_check_middleware_span)  # type: ignore
     ):
         sync_capable = getattr(middleware, "sync_capable", True)
@@ -202,6 +202,6 @@ def _wrap_middleware(middleware: "Any", middleware_name: str) -> "Any":
         "__qualname__",
     ):
         if hasattr(middleware, attr):
-            setattr(SentryWrappingMiddleware, attr, getattr(middleware, attr))
+            setattr(WrappingMiddleware, attr, getattr(middleware, attr))
 
-    return SentryWrappingMiddleware
+    return WrappingMiddleware

@@ -3,7 +3,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, cast
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -74,7 +74,7 @@ def _patch_event_stream() -> None:
     original_iter = EventStream.__iter__
     original_close = EventStream.close
 
-    def sentry_patched_iter(
+    def bugtrack_patched_iter(
         self: "EventStream[Any]",
     ) -> "Iterator[Any]":
         """
@@ -340,9 +340,9 @@ def _patch_event_stream() -> None:
 
         _finish_span(self, None, None, None)
 
-    def sentry_patched_close(self: "EventStream[Any]") -> None:
+    def bugtrack_patched_close(self: "EventStream[Any]") -> None:
         """
-        Closes the AI Client Span unless `sentry_patched_iter()` closes the span first.
+        Closes the AI Client Span unless `bugtrack_patched_iter()` closes the span first.
         """
         if not hasattr(self, "_span"):
             return original_close(self)
@@ -357,8 +357,8 @@ def _patch_event_stream() -> None:
 
         _finish_span(self, None, None, None)
 
-    EventStream.__iter__ = sentry_patched_iter  # type: ignore[method-assign]
-    EventStream.close = sentry_patched_close  # type: ignore[method-assign]
+    EventStream.__iter__ = bugtrack_patched_iter  # type: ignore[method-assign]
+    EventStream.close = bugtrack_patched_close  # type: ignore[method-assign]
 
 
 def _transform_system_instructions(

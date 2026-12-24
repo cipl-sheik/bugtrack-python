@@ -28,7 +28,7 @@ def _make_unraisable(
 
         # Note: If  we replace this with ensure_integration_enabled then
         # we break the exceptiongroup backport;
-        # See: https://github.com/getsentry/sentry-python/issues/3097
+        # See: https://github.com/cipl-sheik/bugtrack-python/issues/3097
         if integration is None:
             return old_unraisablehook(unraisable)
 

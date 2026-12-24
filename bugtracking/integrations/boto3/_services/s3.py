@@ -2,7 +2,7 @@ import json
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 from bugtracking.consts import OP
 from bugtracking.integrations.boto3._instrumentation import _instrument_streaming_body
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from bugtracking.traces import Span
 
 # s3 object apis get `object.*` ops, every other s3 api, e.g. `ListBuckets`, keeps the default `rpc`.
-# https://github.com/getsentry/sentry-conventions/blob/main/model/op/object.json
+# https://github.com/cipl-sheik/bugtrack-conventions/blob/main/model/op/object.json
 _OBJECT_OPS: "Dict[str, str]" = {
     "GetObject": OP.OBJECT_GET,
     "HeadObject": OP.OBJECT_HEAD,

@@ -3,7 +3,7 @@ from datetime import datetime
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.api import get_baggage, get_traceparent
@@ -12,7 +12,7 @@ from bugtracking.crons import monitor
 from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
 from bugtracking.traces import (
     BAGGAGE_HEADER_NAME,
-    SENTRY_TRACE_HEADER_NAME,
+    BUGTRACK_TRACE_HEADER_NAME,
     SegmentNameSource,
     Span,
     SpanStatus,
@@ -82,7 +82,7 @@ def patch_enqueue() -> None:
     old_enqueue = Huey.enqueue
 
     @ensure_integration_enabled(HueyIntegration, old_enqueue)
-    def _sentry_enqueue(
+    def _bugtrack_enqueue(
         self: "Huey", item: "Any"
     ) -> "Optional[Union[Result, ResultGroup]]":
         if HueyChord is not None and isinstance(item, HueyChord):
@@ -98,17 +98,17 @@ def patch_enqueue() -> None:
 
         if bugtracking.get_current_span() is None:
             if not isinstance(item, no_headers_types):
-                item.kwargs["sentry_headers"] = {
+                item.kwargs["bugtrack_headers"] = {
                     BAGGAGE_HEADER_NAME: get_baggage(),
-                    SENTRY_TRACE_HEADER_NAME: get_traceparent(),
+                    BUGTRACK_TRACE_HEADER_NAME: get_traceparent(),
                 }
             return old_enqueue(self, item)
 
         with bugtracking.start_span(
             name=span_name,
             attributes={
-                ATTRIBUTE.SENTRY_OP: OP.QUEUE_PUBLISH,
-                ATTRIBUTE.SENTRY_ORIGIN: HueyIntegration.origin,
+                ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PUBLISH,
+                ATTRIBUTE.BUGTRACK_ORIGIN: HueyIntegration.origin,
                 ATTRIBUTE.MESSAGING_DESTINATION_NAME: self.name,
             },
         ):
@@ -120,13 +120,13 @@ def patch_enqueue() -> None:
                 # recursively call this method for each task within the list, resulting
                 # in the trace propagation data being attached to each task individually
                 # (which we want)
-                item.kwargs["sentry_headers"] = {
+                item.kwargs["bugtrack_headers"] = {
                     BAGGAGE_HEADER_NAME: get_baggage(),
-                    SENTRY_TRACE_HEADER_NAME: get_traceparent(),
+                    BUGTRACK_TRACE_HEADER_NAME: get_traceparent(),
                 }
             return old_enqueue(self, item)
 
-    Huey.enqueue = _sentry_enqueue
+    Huey.enqueue = _bugtrack_enqueue
 
 
 def _make_event_processor(task: "Any") -> "EventProcessor":
@@ -173,7 +173,7 @@ def _capture_exception(exc_info: "ExcInfo") -> None:
 
 def _wrap_task_execute(func: "F") -> "F":
     @ensure_integration_enabled(HueyIntegration, func)
-    def _sentry_execute(*args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_execute(*args: "Any", **kwargs: "Any") -> "Any":
         try:
             result = func(*args, **kwargs)
         except Exception:
@@ -183,14 +183,14 @@ def _wrap_task_execute(func: "F") -> "F":
 
         return result
 
-    return _sentry_execute  # type: ignore
+    return _bugtrack_execute  # type: ignore
 
 
 def patch_execute() -> None:
     old_execute = Huey._execute
 
     @ensure_integration_enabled(HueyIntegration, old_execute)
-    def _sentry_execute(
+    def _bugtrack_execute(
         self: "Huey", task: "Task", timestamp: "Optional[datetime]" = None
     ) -> "Any":
         with bugtracking.isolation_scope() as scope:
@@ -199,15 +199,15 @@ def patch_execute() -> None:
                 scope.clear_breadcrumbs()
                 scope.add_event_processor(_make_event_processor(task))
 
-            sentry_headers = task.kwargs.pop("sentry_headers", None)
-            headers = sentry_headers or {}
+            bugtrack_headers = task.kwargs.pop("bugtrack_headers", None)
+            headers = bugtrack_headers or {}
             bugtracking.continue_trace(headers)
             span_ctx = bugtracking.start_span(
                 name=task.name,
                 attributes={
-                    ATTRIBUTE.SENTRY_OP: OP.QUEUE_PROCESS,
-                    ATTRIBUTE.SENTRY_ORIGIN: HueyIntegration.origin,
-                    ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK,
+                    ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PROCESS,
+                    ATTRIBUTE.BUGTRACK_ORIGIN: HueyIntegration.origin,
+                    ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK,
                     ATTRIBUTE.MESSAGING_DESTINATION_NAME: self.name,
                     ATTRIBUTE.MESSAGING_MESSAGE_ID: task.id,
                     ATTRIBUTE.MESSAGING_MESSAGE_SYSTEM: "huey",
@@ -217,16 +217,16 @@ def patch_execute() -> None:
                 parent_span=None,
             )
 
-            if not getattr(task, "_sentry_is_patched", False):
+            if not getattr(task, "_bugtrack_is_patched", False):
                 task.execute = _wrap_task_execute(task.execute)
                 with capture_internal_exceptions():
                     task.execute = _monitor_periodic_task(self, task, task.execute)
-                task._sentry_is_patched = True
+                task._bugtrack_is_patched = True
 
             with span_ctx:
                 return old_execute(self, task, timestamp)
 
-    Huey._execute = _sentry_execute
+    Huey._execute = _bugtrack_execute
 
 
 def _monitor_periodic_task(
@@ -245,17 +245,17 @@ def _monitor_periodic_task(
     if monitor_config is None:
         logger.debug(
             "Not monitoring Huey periodic task %r: its schedule can't be "
-            "expressed as a Sentry Crons schedule.",
+            "expressed as a AppRadar Crons schedule.",
             task.name,
         )
         return execute
 
     @wraps(execute)
-    def _sentry_monitored_execute(*args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_monitored_execute(*args: "Any", **kwargs: "Any") -> "Any":
         with monitor(monitor_slug=task.name, monitor_config=monitor_config):
             return execute(*args, **kwargs)
 
-    return _sentry_monitored_execute
+    return _bugtrack_monitored_execute
 
 
 _CRONTAB_CODE = crontab().__code__

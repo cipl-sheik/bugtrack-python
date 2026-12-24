@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING, Any, List, Optional, TypedDict
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.ai.utils import set_data_normalized

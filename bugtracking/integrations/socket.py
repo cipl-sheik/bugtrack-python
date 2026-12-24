@@ -1,6 +1,6 @@
 import socket
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking._types import MYPY
@@ -63,8 +63,8 @@ def _patch_create_connection() -> None:
             return real_create_connection(address, timeout, source_address)
 
         attributes: "Attributes" = {
-            ATTRIBUTE.SENTRY_OP: OP.SOCKET_CONNECTION,
-            ATTRIBUTE.SENTRY_ORIGIN: SocketIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.SOCKET_CONNECTION,
+            ATTRIBUTE.BUGTRACK_ORIGIN: SocketIntegration.origin,
             ATTRIBUTE.SERVER_PORT: address[1],
         }
         if address[0] is not None:
@@ -101,8 +101,8 @@ def _patch_getaddrinfo() -> None:
             return real_getaddrinfo(host, port, family, type, proto, flags)
 
         attributes: "Attributes" = {
-            ATTRIBUTE.SENTRY_OP: OP.SOCKET_DNS,
-            ATTRIBUTE.SENTRY_ORIGIN: SocketIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: OP.SOCKET_DNS,
+            ATTRIBUTE.BUGTRACK_ORIGIN: SocketIntegration.origin,
         }
 
         if isinstance(host, str):

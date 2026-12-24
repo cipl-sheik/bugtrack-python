@@ -4,7 +4,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 from bugtracking._batcher import Batcher
 from bugtracking.envelope import Envelope
@@ -27,7 +27,7 @@ class LogBatcher(Batcher["Log"]):
 
     TYPE = "log"
     CLIENT_REPORT_TYPE = "log_item"
-    CONTENT_TYPE = "application/vnd.sentry.items.log+json"
+    CONTENT_TYPE = "application/vnd.bugtrack.items.log+json"
 
     def __init__(
         self,
@@ -126,12 +126,12 @@ class LogBatcher(Batcher["Log"]):
 
     @staticmethod
     def _to_transport_format(item: "Log") -> "Any":
-        if ATTRIBUTE.SENTRY_SEVERITY_NUMBER not in item["attributes"]:
-            item["attributes"][ATTRIBUTE.SENTRY_SEVERITY_NUMBER] = item[
+        if ATTRIBUTE.BUGTRACK_SEVERITY_NUMBER not in item["attributes"]:
+            item["attributes"][ATTRIBUTE.BUGTRACK_SEVERITY_NUMBER] = item[
                 "severity_number"
             ]
-        if ATTRIBUTE.SENTRY_SEVERITY_TEXT not in item["attributes"]:
-            item["attributes"][ATTRIBUTE.SENTRY_SEVERITY_TEXT] = item["severity_text"]
+        if ATTRIBUTE.BUGTRACK_SEVERITY_TEXT not in item["attributes"]:
+            item["attributes"][ATTRIBUTE.BUGTRACK_SEVERITY_TEXT] = item["severity_text"]
 
         res = {
             "timestamp": int(item["time_unix_nano"]) / 1.0e9,

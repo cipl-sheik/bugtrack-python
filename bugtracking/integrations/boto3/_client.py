@@ -10,8 +10,8 @@ from bugtracking.integrations.boto3._instrumentation import (
     _get_error_attributes,
     _get_response_attributes,
     _instrument_streaming_body,
-    _sentry_before_sign,
-    _sentry_request_created,
+    _bugtrack_before_sign,
+    _bugtrack_request_created,
     _start_client_span,
 )
 from bugtracking.integrations.boto3._services.bedrock import _BedrockExtension
@@ -78,14 +78,14 @@ def _patch_botocore_client() -> None:
     orig_init = BaseClient.__init__
     orig_make_api_call = BaseClient._make_api_call  # type: ignore
 
-    def sentry_patched_init(self: "BaseClient", *args: "Any", **kwargs: "Any") -> None:
+    def bugtrack_patched_init(self: "BaseClient", *args: "Any", **kwargs: "Any") -> None:
         orig_init(self, *args, **kwargs)
         with capture_internal_exceptions():
-            self.meta.events.register("request-created", _sentry_request_created)
+            self.meta.events.register("request-created", _bugtrack_request_created)
             # run after other `before-sign` handlers so existing baggage is preserved.
-            self.meta.events.register_last("before-sign", _sentry_before_sign)
+            self.meta.events.register_last("before-sign", _bugtrack_before_sign)
 
-    def sentry_patched_make_api_call(
+    def bugtrack_patched_make_api_call(
         self: "BaseClient", operation_name: str, api_params: "Dict[str, Any]"
     ) -> "Any":
         """
@@ -172,5 +172,5 @@ def _patch_botocore_client() -> None:
             span.end()
         return parsed
 
-    BaseClient.__init__ = sentry_patched_init  # type: ignore
-    BaseClient._make_api_call = sentry_patched_make_api_call  # type: ignore
+    BaseClient.__init__ = bugtrack_patched_init  # type: ignore
+    BaseClient._make_api_call = bugtrack_patched_make_api_call  # type: ignore

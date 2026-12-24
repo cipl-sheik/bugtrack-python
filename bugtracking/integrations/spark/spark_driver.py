@@ -29,7 +29,7 @@ class SparkIntegration(Integration):
         version = parse_version(PYSPARK_VERSION)
         _check_minimum_version(SparkIntegration, version)
 
-        _setup_sentry_tracing()
+        _setup_bugtrack_tracing()
 
 
 def _set_app_properties() -> None:
@@ -42,16 +42,16 @@ def _set_app_properties() -> None:
     spark_context = SparkContext._active_spark_context
     if spark_context:
         spark_context.setLocalProperty(
-            "sentry_app_name",
+            "bugtrack_app_name",
             spark_context.appName,
         )
         spark_context.setLocalProperty(
-            "sentry_application_id",
+            "bugtrack_application_id",
             spark_context.applicationId,
         )
 
 
-def _start_sentry_listener(sc: "SparkContext") -> None:
+def _start_bugtrack_listener(sc: "SparkContext") -> None:
     """
     Start java gateway server to add custom `SparkListener`
     """
@@ -59,7 +59,7 @@ def _start_sentry_listener(sc: "SparkContext") -> None:
 
     gw = sc._gateway
     ensure_callback_server_started(gw)
-    listener = SentryListener()
+    listener = SparkListenerHook()
     sc._jsc.sc().addSparkListener(listener)
 
 
@@ -98,7 +98,7 @@ def _add_event_processor(sc: "SparkContext") -> None:
 
 
 def _activate_integration(sc: "SparkContext") -> None:
-    _start_sentry_listener(sc)
+    _start_bugtrack_listener(sc)
     _set_app_properties()
     _add_event_processor(sc)
 
@@ -109,17 +109,17 @@ def _patch_spark_context_init() -> None:
     spark_context_init = SparkContext._do_init
 
     @ensure_integration_enabled(SparkIntegration, spark_context_init)
-    def _sentry_patched_spark_context_init(
+    def _bugtrack_patched_spark_context_init(
         self: "SparkContext", *args: "Any", **kwargs: "Any"
     ) -> "Optional[Any]":
         rv = spark_context_init(self, *args, **kwargs)
         _activate_integration(self)
         return rv
 
-    SparkContext._do_init = _sentry_patched_spark_context_init
+    SparkContext._do_init = _bugtrack_patched_spark_context_init
 
 
-def _setup_sentry_tracing() -> None:
+def _setup_bugtrack_tracing() -> None:
     from pyspark import SparkContext  # noqa: PLC0415
 
     if SparkContext._active_spark_context is not None:
@@ -208,7 +208,7 @@ class SparkListener:
         implements = ["org.apache.spark.scheduler.SparkListenerInterface"]
 
 
-class SentryListener(SparkListener):
+class SparkListenerHook(SparkListener):
     def _add_breadcrumb(
         self,
         level: str,

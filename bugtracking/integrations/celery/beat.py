@@ -78,13 +78,13 @@ def _get_monitor_config(
         if interval_schedule is None:
             if seconds < 60:
                 logger.warning(
-                    "Intervals shorter than one minute are not supported by Sentry Crons. Monitor '%s' has an interval of %s seconds. Use the `exclude_beat_tasks` option in the celery integration to exclude it.",
+                    "Intervals shorter than one minute are not supported by AppRadar Crons. Monitor '%s' has an interval of %s seconds. Use the `exclude_beat_tasks` option in the celery integration to exclude it.",
                     monitor_name,
                     int(seconds),
                 )
             else:
                 logger.warning(
-                    "Sentry Crons only supports intervals of whole minutes. Monitor '%s' has an interval of %s seconds. Use the `exclude_beat_tasks` option in the celery integration to exclude it.",
+                    "AppRadar Crons only supports intervals of whole minutes. Monitor '%s' has an interval of %s seconds. Use the `exclude_beat_tasks` option in the celery integration to exclude it.",
                     monitor_name,
                     int(seconds),
                 )
@@ -96,7 +96,7 @@ def _get_monitor_config(
 
     else:
         logger.warning(
-            "Celery schedule type '%s' not supported by Sentry Crons.",
+            "Celery schedule type '%s' not supported by AppRadar Crons.",
             type(celery_schedule),
         )
         return {}
@@ -127,7 +127,7 @@ def _apply_crons_data_to_schedule_entry(
     integration: "bugtracking.integrations.celery.CeleryIntegration",
 ) -> None:
     """
-    Add Sentry Crons information to the schedule_entry headers.
+    Add AppRadar Crons information to the schedule_entry headers.
     """
     if not integration.monitor_beat_tasks:
         return
@@ -152,8 +152,8 @@ def _apply_crons_data_to_schedule_entry(
     headers = schedule_entry.options.pop("headers", {})
     headers.update(
         {
-            "sentry-monitor-slug": monitor_name,
-            "sentry-monitor-config": monitor_config,
+            "bugtrack-monitor-slug": monitor_name,
+            "bugtrack-monitor-config": monitor_config,
         }
     )
 
@@ -162,9 +162,9 @@ def _apply_crons_data_to_schedule_entry(
         monitor_config=monitor_config,
         status=MonitorStatus.IN_PROGRESS,
     )
-    headers.update({"sentry-monitor-check-in-id": check_in_id})
+    headers.update({"bugtrack-monitor-check-in-id": check_in_id})
 
-    # Set the Sentry configuration in the options of the ScheduleEntry.
+    # Set the AppRadar configuration in the options of the ScheduleEntry.
     # Those will be picked up in `apply_async` and added to the headers.
     schedule_entry.options["headers"] = headers
 
@@ -174,23 +174,23 @@ def _wrap_beat_scheduler(
 ) -> "Callable[..., Any]":
     """
     Makes sure that:
-    - a new Sentry trace is started for each task started by Celery Beat and
+    - a new AppRadar trace is started for each task started by Celery Beat and
       it is propagated to the task.
-    - the Sentry Crons information is set in the Celery Beat task's
-      headers so that is monitored with Sentry Crons.
+    - the AppRadar Crons information is set in the Celery Beat task's
+      headers so that is monitored with AppRadar Crons.
 
     After the patched function is called,
     Celery Beat will call apply_async to put the task in the queue.
     """
     # Patch only once
     # Can't use __name__ here, because some of our tests mock original_apply_entry
-    already_patched = "sentry_patched_scheduler" in str(original_function)
+    already_patched = "bugtrack_patched_scheduler" in str(original_function)
     if already_patched:
         return original_function
 
     from bugtracking.integrations.celery import CeleryIntegration  # noqa: PLC0415
 
-    def sentry_patched_scheduler(*args: "Any", **kwargs: "Any") -> None:
+    def bugtrack_patched_scheduler(*args: "Any", **kwargs: "Any") -> None:
         integration = bugtracking.get_client().get_integration(CeleryIntegration)
         if integration is None:
             return original_function(*args, **kwargs)
@@ -205,7 +205,7 @@ def _wrap_beat_scheduler(
 
         return original_function(*args, **kwargs)
 
-    return sentry_patched_scheduler
+    return bugtrack_patched_scheduler
 
 
 def _patch_beat_apply_entry() -> None:
@@ -230,17 +230,17 @@ def crons_task_success(sender: "Task", **kwargs: "dict[Any, Any]") -> None:
     logger.debug("celery_task_success %s", sender)
     headers = _get_headers(sender)
 
-    if "sentry-monitor-slug" not in headers:
+    if "bugtrack-monitor-slug" not in headers:
         return
 
-    monitor_config = headers.get("sentry-monitor-config", {})
+    monitor_config = headers.get("bugtrack-monitor-config", {})
 
-    start_timestamp_s = headers.get("sentry-monitor-start-timestamp-s")
+    start_timestamp_s = headers.get("bugtrack-monitor-start-timestamp-s")
 
     capture_checkin(
-        monitor_slug=headers["sentry-monitor-slug"],
+        monitor_slug=headers["bugtrack-monitor-slug"],
         monitor_config=monitor_config,
-        check_in_id=headers["sentry-monitor-check-in-id"],
+        check_in_id=headers["bugtrack-monitor-check-in-id"],
         duration=(
             _now_seconds_since_epoch() - float(start_timestamp_s)
             if start_timestamp_s
@@ -254,17 +254,17 @@ def crons_task_failure(sender: "Task", **kwargs: "dict[Any, Any]") -> None:
     logger.debug("celery_task_failure %s", sender)
     headers = _get_headers(sender)
 
-    if "sentry-monitor-slug" not in headers:
+    if "bugtrack-monitor-slug" not in headers:
         return
 
-    monitor_config = headers.get("sentry-monitor-config", {})
+    monitor_config = headers.get("bugtrack-monitor-config", {})
 
-    start_timestamp_s = headers.get("sentry-monitor-start-timestamp-s")
+    start_timestamp_s = headers.get("bugtrack-monitor-start-timestamp-s")
 
     capture_checkin(
-        monitor_slug=headers["sentry-monitor-slug"],
+        monitor_slug=headers["bugtrack-monitor-slug"],
         monitor_config=monitor_config,
-        check_in_id=headers["sentry-monitor-check-in-id"],
+        check_in_id=headers["bugtrack-monitor-check-in-id"],
         duration=(
             _now_seconds_since_epoch() - float(start_timestamp_s)
             if start_timestamp_s
@@ -278,17 +278,17 @@ def crons_task_retry(sender: "Task", **kwargs: "dict[Any, Any]") -> None:
     logger.debug("celery_task_retry %s", sender)
     headers = _get_headers(sender)
 
-    if "sentry-monitor-slug" not in headers:
+    if "bugtrack-monitor-slug" not in headers:
         return
 
-    monitor_config = headers.get("sentry-monitor-config", {})
+    monitor_config = headers.get("bugtrack-monitor-config", {})
 
-    start_timestamp_s = headers.get("sentry-monitor-start-timestamp-s")
+    start_timestamp_s = headers.get("bugtrack-monitor-start-timestamp-s")
 
     capture_checkin(
-        monitor_slug=headers["sentry-monitor-slug"],
+        monitor_slug=headers["bugtrack-monitor-slug"],
         monitor_config=monitor_config,
-        check_in_id=headers["sentry-monitor-check-in-id"],
+        check_in_id=headers["bugtrack-monitor-check-in-id"],
         duration=(
             _now_seconds_since_epoch() - float(start_timestamp_s)
             if start_timestamp_s

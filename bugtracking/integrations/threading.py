@@ -55,7 +55,7 @@ class ThreadingIntegration(Integration):
         )
 
         @wraps(old_start)
-        def sentry_start(self: "Thread", *a: "Any", **kw: "Any") -> "Any":
+        def bugtrack_start(self: "Thread", *a: "Any", **kw: "Any") -> "Any":
             integration = bugtracking.get_client().get_integration(ThreadingIntegration)
             if integration is None:
                 return old_start(self, *a, **kw)
@@ -64,7 +64,7 @@ class ThreadingIntegration(Integration):
                 if is_async_emulated_with_threads:
                     logger.warning(
                         "There is a known issue with Django channels 2.x and 3.x when using Python 3.8 or older. "
-                        "(Async support is emulated using threads and some Sentry data may be leaked between those threads.) "
+                        "(Async support is emulated using threads and some AppRadar data may be leaked between those threads.) "
                         "Please either upgrade to Django channels 4.0+, use Django's async features "
                         "available in Django 3.1+ instead of Django channels, or upgrade to Python 3.9+.",
                     )
@@ -80,7 +80,7 @@ class ThreadingIntegration(Integration):
 
             # Patching instance methods in `start()` creates a reference cycle if
             # done in a naive way. See
-            # https://github.com/getsentry/sentry-python/pull/434
+            # https://github.com/cipl-sheik/bugtrack-python/pull/434
             #
             # In threading module, using current_thread API will access current thread instance
             # without holding it to avoid a reference cycle in an easier way.
@@ -94,7 +94,7 @@ class ThreadingIntegration(Integration):
 
             return old_start(self, *a, **kw)
 
-        Thread.start = sentry_start  # type: ignore
+        Thread.start = bugtrack_start  # type: ignore
         ThreadPoolExecutor.submit = _wrap_threadpool_executor_submit(  # type: ignore
             ThreadPoolExecutor.submit, is_async_emulated_with_threads
         )
@@ -132,7 +132,7 @@ def _wrap_threadpool_executor_submit(
     """
 
     @wraps(func)
-    def sentry_submit(
+    def bugtrack_submit(
         self: "ThreadPoolExecutor",
         fn: "Callable[..., T]",
         *args: "Any",
@@ -162,7 +162,7 @@ def _wrap_threadpool_executor_submit(
 
         return func(self, wrapped_fn, *args, **kwargs)
 
-    return sentry_submit
+    return bugtrack_submit
 
 
 def _capture_exception() -> "ExcInfo":

@@ -55,7 +55,7 @@ class FlagBuffer:
 def add_feature_flag(flag: str, result: bool) -> None:
     """
     Records a flag and its value to be sent on subsequent error events.
-    We recommend you do this on flag evaluations. Flags are buffered per Sentry scope.
+    We recommend you do this on flag evaluations. Flags are buffered per AppRadar scope.
     """
 
     flags = bugtracking.get_isolation_scope().flags

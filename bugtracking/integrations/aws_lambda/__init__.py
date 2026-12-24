@@ -46,7 +46,7 @@ class AwsLambdaIntegration(Integration):
 
         old_handle_event_request = lambda_bootstrap.handle_event_request
 
-        def sentry_handle_event_request(  # type: ignore
+        def bugtrack_handle_event_request(  # type: ignore
             lambda_runtime_client, request_handler, *args, **kwargs
         ):
             request_handler = _wrap_handler(request_handler)
@@ -54,7 +54,7 @@ class AwsLambdaIntegration(Integration):
                 lambda_runtime_client, request_handler, *args, **kwargs
             )
 
-        lambda_bootstrap.handle_event_request = sentry_handle_event_request
+        lambda_bootstrap.handle_event_request = bugtrack_handle_event_request
 
         # Patch the runtime client to drain the queue. This should work
         # even when the SDK is initialized inside of the handler

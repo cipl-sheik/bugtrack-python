@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from functools import wraps
 from typing import TYPE_CHECKING, cast
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking import consts
@@ -738,8 +738,8 @@ def _new_sync_chat_completion(
     span = bugtracking.start_span(
         name=f"chat {model}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: consts.OP.GEN_AI_CHAT,
-            ATTRIBUTE.SENTRY_ORIGIN: OpenAIIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: consts.OP.GEN_AI_CHAT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: OpenAIIntegration.origin,
             ATTRIBUTE.GEN_AI_PROVIDER_NAME: "openai",
             ATTRIBUTE.GEN_AI_RESPONSE_STREAMING: is_streaming_response,
         },
@@ -816,8 +816,8 @@ async def _new_async_chat_completion(
     span = bugtracking.start_span(
         name=f"chat {model}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: consts.OP.GEN_AI_CHAT,
-            ATTRIBUTE.SENTRY_ORIGIN: OpenAIIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: consts.OP.GEN_AI_CHAT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: OpenAIIntegration.origin,
             ATTRIBUTE.GEN_AI_PROVIDER_NAME: "openai",
             ATTRIBUTE.GEN_AI_RESPONSE_STREAMING: is_streaming_response,
         },
@@ -1183,7 +1183,7 @@ def _wrap_chat_completion_create(
     f: "Callable[..., Union[ChatCompletion, Stream[ChatCompletionChunk]]]",
 ) -> "Callable[..., Coroutine[Any, Any, Union[ChatCompletion, Stream[ChatCompletionChunk]]]]":
     @wraps(f)
-    def _sentry_patched_create_sync(*args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_patched_create_sync(*args: "Any", **kwargs: "Any") -> "Any":
         integration = bugtracking.get_client().get_integration(OpenAIIntegration)
         if integration is None or "messages" not in kwargs:
             # no "messages" means invalid call (in all versions of openai), let it return error
@@ -1191,14 +1191,14 @@ def _wrap_chat_completion_create(
 
         return _new_sync_chat_completion(f, *args, **kwargs)
 
-    return _sentry_patched_create_sync
+    return _bugtrack_patched_create_sync
 
 
 def _wrap_async_chat_completion_create(
     f: "Callable[..., Coroutine[Any, Any, Union[ChatCompletion, AsyncStream[ChatCompletionChunk]]]]",
 ) -> "Callable[..., Coroutine[Any, Any, Union[ChatCompletion, AsyncStream[ChatCompletionChunk]]]]":
     @wraps(f)
-    async def _sentry_patched_create_async(
+    async def _bugtrack_patched_create_async(
         *args: "Any", **kwargs: "Any"
     ) -> "Union[ChatCompletion, AsyncStream[ChatCompletionChunk]]":
         integration = bugtracking.get_client().get_integration(OpenAIIntegration)
@@ -1208,7 +1208,7 @@ def _wrap_async_chat_completion_create(
 
         return await _new_async_chat_completion(f, *args, **kwargs)
 
-    return _sentry_patched_create_async
+    return _bugtrack_patched_create_async
 
 
 def _new_sync_embeddings_create(f: "Any", *args: "Any", **kwargs: "Any") -> "Any":
@@ -1222,8 +1222,8 @@ def _new_sync_embeddings_create(f: "Any", *args: "Any", **kwargs: "Any") -> "Any
     with bugtracking.start_span(
         name=f"embeddings {model}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: consts.OP.GEN_AI_EMBEDDINGS,
-            ATTRIBUTE.SENTRY_ORIGIN: OpenAIIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: consts.OP.GEN_AI_EMBEDDINGS,
+            ATTRIBUTE.BUGTRACK_ORIGIN: OpenAIIntegration.origin,
             ATTRIBUTE.GEN_AI_PROVIDER_NAME: "openai",
         },
     ) as span:
@@ -1259,8 +1259,8 @@ async def _new_async_embeddings_create(
     with bugtracking.start_span(
         name=f"embeddings {model}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: consts.OP.GEN_AI_EMBEDDINGS,
-            ATTRIBUTE.SENTRY_ORIGIN: OpenAIIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: consts.OP.GEN_AI_EMBEDDINGS,
+            ATTRIBUTE.BUGTRACK_ORIGIN: OpenAIIntegration.origin,
             ATTRIBUTE.GEN_AI_PROVIDER_NAME: "openai",
         },
     ) as span:
@@ -1283,26 +1283,26 @@ async def _new_async_embeddings_create(
 
 def _wrap_embeddings_create(f: "Any") -> "Any":
     @wraps(f)
-    def _sentry_patched_create_sync(*args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_patched_create_sync(*args: "Any", **kwargs: "Any") -> "Any":
         integration = bugtracking.get_client().get_integration(OpenAIIntegration)
         if integration is None:
             return f(*args, **kwargs)
 
         return _new_sync_embeddings_create(f, *args, **kwargs)
 
-    return _sentry_patched_create_sync
+    return _bugtrack_patched_create_sync
 
 
 def _wrap_async_embeddings_create(f: "Any") -> "Any":
     @wraps(f)
-    async def _sentry_patched_create_async(*args: "Any", **kwargs: "Any") -> "Any":
+    async def _bugtrack_patched_create_async(*args: "Any", **kwargs: "Any") -> "Any":
         integration = bugtracking.get_client().get_integration(OpenAIIntegration)
         if integration is None:
             return await f(*args, **kwargs)
 
         return await _new_async_embeddings_create(f, *args, **kwargs)
 
-    return _sentry_patched_create_async
+    return _bugtrack_patched_create_async
 
 
 def _new_sync_responses_create(
@@ -1326,8 +1326,8 @@ def _new_sync_responses_create(
     span = bugtracking.start_span(
         name=f"responses {model}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: consts.OP.GEN_AI_CHAT,
-            ATTRIBUTE.SENTRY_ORIGIN: OpenAIIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: consts.OP.GEN_AI_CHAT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: OpenAIIntegration.origin,
             ATTRIBUTE.GEN_AI_PROVIDER_NAME: "openai",
             ATTRIBUTE.GEN_AI_RESPONSE_STREAMING: is_streaming_response,
         },
@@ -1394,8 +1394,8 @@ async def _new_async_responses_create(
     span = bugtracking.start_span(
         name=f"responses {model}",
         attributes={
-            ATTRIBUTE.SENTRY_OP: consts.OP.GEN_AI_CHAT,
-            ATTRIBUTE.SENTRY_ORIGIN: OpenAIIntegration.origin,
+            ATTRIBUTE.BUGTRACK_OP: consts.OP.GEN_AI_CHAT,
+            ATTRIBUTE.BUGTRACK_ORIGIN: OpenAIIntegration.origin,
             ATTRIBUTE.GEN_AI_PROVIDER_NAME: "openai",
             ATTRIBUTE.GEN_AI_RESPONSE_STREAMING: is_streaming_response,
         },
@@ -1442,21 +1442,21 @@ async def _new_async_responses_create(
 
 def _wrap_responses_create(f: "Any") -> "Any":
     @wraps(f)
-    def _sentry_patched_create_sync(*args: "Any", **kwargs: "Any") -> "Any":
+    def _bugtrack_patched_create_sync(*args: "Any", **kwargs: "Any") -> "Any":
         integration = bugtracking.get_client().get_integration(OpenAIIntegration)
         if integration is None:
             return f(*args, **kwargs)
 
         return _new_sync_responses_create(f, *args, **kwargs)
 
-    return _sentry_patched_create_sync
+    return _bugtrack_patched_create_sync
 
 
 def _wrap_async_responses_create(
     f: "Callable[..., Coroutine[Any, Any, Union[Response, AsyncStream[ResponseStreamEvent]]]]",
 ) -> "Callable[..., Coroutine[Any, Any, Union[Response, AsyncStream[ResponseStreamEvent]]]]":
     @wraps(f)
-    async def _sentry_patched_responses_async(
+    async def _bugtrack_patched_responses_async(
         *args: "Any", **kwargs: "Any"
     ) -> "Union[Response, AsyncStream[ResponseStreamEvent]]":
         integration = bugtracking.get_client().get_integration(OpenAIIntegration)
@@ -1465,7 +1465,7 @@ def _wrap_async_responses_create(
 
         return await _new_async_responses_create(f, *args, **kwargs)
 
-    return _sentry_patched_responses_async
+    return _bugtrack_patched_responses_async
 
 
 def _is_given(obj: "Any") -> bool:

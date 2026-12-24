@@ -154,7 +154,7 @@ def _open_check_ins(
     job: "Job",
     run_times: "List[datetime]",
 ) -> None:
-    if getattr(job.func, "_sentry_monitored", False):
+    if getattr(job.func, "_bugtrack_monitored", False):
         return
 
     # The generated id changes on every restart
@@ -177,7 +177,7 @@ def _open_check_ins(
     monitor_config = _get_monitor_config(job.trigger)
     if monitor_config is None:
         logger.debug(
-            "Not monitoring APScheduler job %r: Sentry Crons can't express its "
+            "Not monitoring APScheduler job %r: AppRadar Crons can't express its "
             "trigger %r.",
             job.id,
             job.trigger,
@@ -192,8 +192,8 @@ def _open_check_ins(
             job.name,
         )
 
-    if not hasattr(executor, "_sentry_check_ins"):
-        executor._sentry_check_ins = {}
+    if not hasattr(executor, "_bugtrack_check_ins"):
+        executor._bugtrack_check_ins = {}
 
     check_in_id = capture_checkin(
         monitor_slug=monitor_slug,
@@ -201,7 +201,7 @@ def _open_check_ins(
         status=MonitorStatus.IN_PROGRESS,
     )
     if check_in_id is not None:
-        executor._sentry_check_ins[(job.id, run_time)] = (
+        executor._bugtrack_check_ins[(job.id, run_time)] = (
             monitor_slug,
             check_in_id,
             monitor_config,
@@ -213,7 +213,7 @@ def _close_check_in(
     executor: "BaseExecutor", job_id: str, run_time: "datetime", status: str
 ) -> None:
     check_ins: "Dict[Tuple[str, datetime], Tuple[str, str, MonitorConfig, float]]" = (
-        getattr(executor, "_sentry_check_ins", {})
+        getattr(executor, "_bugtrack_check_ins", {})
     )
     pending = check_ins.pop((job_id, run_time), None)
     if pending is None:
@@ -235,7 +235,7 @@ def _patch_executor() -> None:
     old_run_job_error = BaseExecutor._run_job_error
 
     @wraps(old_submit_job)
-    def sentry_submit_job(
+    def bugtrack_submit_job(
         self: "BaseExecutor",
         job: "Job",
         run_times: "List[datetime]",
@@ -257,7 +257,7 @@ def _patch_executor() -> None:
             raise
 
     @wraps(old_run_job_success)
-    def sentry_run_job_success(
+    def bugtrack_run_job_success(
         self: "BaseExecutor",
         job_id: str,
         events: "List[Any]",
@@ -279,11 +279,11 @@ def _patch_executor() -> None:
         return old_run_job_success(self, job_id, events, *args, **kwargs)
 
     @wraps(old_run_job_error)
-    def sentry_run_job_error(
+    def bugtrack_run_job_error(
         self: "BaseExecutor", job_id: str, *args: "Any", **kwargs: "Any"
     ) -> None:
         with capture_internal_exceptions():
-            check_ins = getattr(self, "_sentry_check_ins", {})
+            check_ins = getattr(self, "_bugtrack_check_ins", {})
             # We don't get the run time here, so close the oldest open run
             run_time = next((t for job, t in check_ins.keys() if job == job_id), None)
             if run_time is not None:
@@ -291,6 +291,6 @@ def _patch_executor() -> None:
 
         return old_run_job_error(self, job_id, *args, **kwargs)
 
-    BaseExecutor.submit_job = sentry_submit_job
-    BaseExecutor._run_job_success = sentry_run_job_success
-    BaseExecutor._run_job_error = sentry_run_job_error
+    BaseExecutor.submit_job = bugtrack_submit_job
+    BaseExecutor._run_job_success = bugtrack_run_job_success
+    BaseExecutor._run_job_error = bugtrack_run_job_error

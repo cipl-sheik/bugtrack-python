@@ -3,7 +3,7 @@ import re
 import time
 import weakref
 
-from sentry_conventions.attributes import ATTRIBUTE
+from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
 from bugtracking.consts import OP
@@ -84,7 +84,7 @@ class RqIntegration(Integration):
         old_perform_job = worker_cls.perform_job
 
         @functools.wraps(old_perform_job)
-        def sentry_patched_perform_job(
+        def bugtrack_patched_perform_job(
             self: "Any", job: "Job", queue: "Queue", *args: "Any", **kwargs: "Any"
         ) -> bool:
             client = bugtracking.get_client()
@@ -103,7 +103,7 @@ class RqIntegration(Integration):
                     scope.add_event_processor(_make_event_processor(weakref.ref(job)))
 
                     bugtracking.continue_trace(
-                        job.meta.get("_sentry_trace_headers") or {}
+                        job.meta.get("_bugtrack_trace_headers") or {}
                     )
 
                     Scope.set_custom_sampling_context({"rq_job": job})
@@ -113,9 +113,9 @@ class RqIntegration(Integration):
                         func_name = job.func_name
 
                     attributes: "Attributes" = {
-                        ATTRIBUTE.SENTRY_OP: OP.QUEUE_PROCESS,
-                        ATTRIBUTE.SENTRY_ORIGIN: RqIntegration.origin,
-                        ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK,
+                        ATTRIBUTE.BUGTRACK_OP: OP.QUEUE_PROCESS,
+                        ATTRIBUTE.BUGTRACK_ORIGIN: RqIntegration.origin,
+                        ATTRIBUTE.BUGTRACK_SEGMENT_NAME_SOURCE: SegmentNameSource.TASK,
                         ATTRIBUTE.MESSAGING_MESSAGE_ID: job.id,
                         ATTRIBUTE.MESSAGING_DESTINATION_NAME: queue.name,
                     }
@@ -151,11 +151,11 @@ class RqIntegration(Integration):
 
             return rv
 
-        worker_cls.perform_job = sentry_patched_perform_job
+        worker_cls.perform_job = bugtrack_patched_perform_job
 
         old_handle_exception = worker_cls.handle_exception
 
-        def sentry_patched_handle_exception(
+        def bugtrack_patched_handle_exception(
             self: "Worker", job: "Any", *exc_info: "Any", **kwargs: "Any"
         ) -> "Any":
             retry = (
@@ -169,12 +169,12 @@ class RqIntegration(Integration):
 
             return old_handle_exception(self, job, *exc_info, **kwargs)
 
-        worker_cls.handle_exception = sentry_patched_handle_exception
+        worker_cls.handle_exception = bugtrack_patched_handle_exception
 
         old_enqueue_job = Queue.enqueue_job
 
         @functools.wraps(old_enqueue_job)
-        def sentry_patched_enqueue_job(
+        def bugtrack_patched_enqueue_job(
             self: "Queue", job: "Any", **kwargs: "Any"
         ) -> "Any":
             client = bugtracking.get_client()
@@ -183,13 +183,13 @@ class RqIntegration(Integration):
 
             scope = bugtracking.get_current_scope()
             if scope.span is not None:
-                job.meta["_sentry_trace_headers"] = dict(
+                job.meta["_bugtrack_trace_headers"] = dict(
                     scope.iter_trace_propagation_headers()
                 )
 
             return old_enqueue_job(self, job, **kwargs)
 
-        Queue.enqueue_job = sentry_patched_enqueue_job
+        Queue.enqueue_job = bugtrack_patched_enqueue_job
 
         ignore_logger_for_events("rq.worker")
 
@@ -243,7 +243,7 @@ def _is_portable_crontab_field(field: str, is_weekday: bool) -> bool:
         if match is None:
             return False
         first, last = match.groups()
-        # rq-scheduler's crontab parser and Sentry read these differently.
+        # rq-scheduler's crontab parser and AppRadar read these differently.
         if last is not None and int(last) <= int(first):
             return False
         if is_weekday and first is not None and last is None and "/" in item:
@@ -311,7 +311,7 @@ def _start_check_in(
     if monitor_config is None:
         logger.debug(
             "Not monitoring RQ job %r: its schedule can't be expressed as a "
-            "Sentry Crons schedule.",
+            "AppRadar Crons schedule.",
             monitor_slug,
         )
         return None

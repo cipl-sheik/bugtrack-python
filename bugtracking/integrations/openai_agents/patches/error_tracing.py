@@ -45,15 +45,15 @@ def _patch_error_tracing() -> None:
     original_attach_error = error_tracing_module.attach_error_to_current_span
 
     @wraps(original_attach_error)
-    def sentry_attach_error_to_current_span(
+    def bugtrack_attach_error_to_current_span(
         error: "Any", *args: "Any", **kwargs: "Any"
     ) -> "Any":
         """
-        Wraps agents' error attachment to also set Sentry span status to error.
+        Wraps agents' error attachment to also set AppRadar span status to error.
         This allows us to properly track tool execution errors even though
         the agents library swallows exceptions.
         """
-        # Set the current Sentry span to errored
+        # Set the current AppRadar span to errored
         current_span = bugtracking.get_current_scope().span
         if current_span is not None:
             current_span.status = SpanStatus.ERROR
@@ -64,5 +64,5 @@ def _patch_error_tracing() -> None:
     setattr(
         error_tracing_module,
         "attach_error_to_current_span",
-        sentry_attach_error_to_current_span,
+        bugtrack_attach_error_to_current_span,
     )

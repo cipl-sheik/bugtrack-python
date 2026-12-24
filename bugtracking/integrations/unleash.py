@@ -23,7 +23,7 @@ class UnleashIntegration(Integration):
         old_is_enabled = UnleashClient.is_enabled
 
         @wraps(old_is_enabled)
-        def sentry_is_enabled(
+        def bugtrack_is_enabled(
             self: "UnleashClient", feature: str, *args: "Any", **kwargs: "Any"
         ) -> "Any":
             enabled = old_is_enabled(self, feature, *args, **kwargs)
@@ -34,4 +34,4 @@ class UnleashIntegration(Integration):
 
             return enabled
 
-        UnleashClient.is_enabled = sentry_is_enabled  # type: ignore
+        UnleashClient.is_enabled = bugtrack_is_enabled  # type: ignore

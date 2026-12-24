@@ -101,7 +101,7 @@ def transform_openai_content_part(
     content_part: "Dict[str, Any]",
 ) -> "Optional[Dict[str, Any]]":
     """
-    Transform an OpenAI/LiteLLM content part to Sentry's standardized format.
+    Transform an OpenAI/LiteLLM content part to AppRadar's standardized format.
 
     This handles the OpenAI image_url format used by OpenAI and LiteLLM SDKs.
 
@@ -171,7 +171,7 @@ def transform_anthropic_content_part(
     content_part: "Dict[str, Any]",
 ) -> "Optional[Dict[str, Any]]":
     """
-    Transform an Anthropic content part to Sentry's standardized format.
+    Transform an Anthropic content part to AppRadar's standardized format.
 
     This handles the Anthropic image and document formats with source dictionaries.
 
@@ -242,7 +242,7 @@ def transform_google_content_part(
     content_part: "Dict[str, Any]",
 ) -> "Optional[Dict[str, Any]]":
     """
-    Transform a Google GenAI content part to Sentry's standardized format.
+    Transform a Google GenAI content part to AppRadar's standardized format.
 
     This handles the Google GenAI inline_data and file_data formats.
 
@@ -297,7 +297,7 @@ def transform_generic_content_part(
     content_part: "Dict[str, Any]",
 ) -> "Optional[Dict[str, Any]]":
     """
-    Transform a generic/LangChain-style content part to Sentry's standardized format.
+    Transform a generic/LangChain-style content part to AppRadar's standardized format.
 
     This handles generic formats where the type indicates the modality and
     the data is provided via direct base64, url, or file_id fields.
@@ -367,7 +367,7 @@ def transform_content_part(
     content_part: "Dict[str, Any]",
 ) -> "Optional[Dict[str, Any]]":
     """
-    Transform a content part from various AI SDK formats to Sentry's standardized format.
+    Transform a content part from various AI SDK formats to AppRadar's standardized format.
 
     This is a heuristic dispatcher that detects the format and delegates to the
     appropriate SDK-specific transformer. For direct SDK integration, prefer using
