@@ -242,8 +242,22 @@ def _status_from_hint(hint: "Optional[Dict[str, Any]]") -> "Optional[int]":
             status = _as_http_status(getattr(exc, attr, None))
             if status is not None:
                 return status
+        status = _status_from_exception_type(exc)
+        if status is not None:
+            return status
         exc = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
         seen += 1
+    return None
+
+
+def _status_from_exception_type(exc: "Any") -> "Optional[int]":
+    """Django's Http404 and PermissionDenied carry no status attribute."""
+    for cls in type(exc).__mro__:
+        module = getattr(cls, "__module__", "") or ""
+        if cls.__name__ in ("Http404", "Resolver404") and module.startswith("django"):
+            return 404
+        if cls.__name__ == "PermissionDenied" and module.startswith("django"):
+            return 403
     return None
 
 

@@ -12,7 +12,8 @@ if TYPE_CHECKING:
     from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Type, Union
 
 
-_DEFAULT_FAILED_REQUEST_STATUS_CODES = frozenset(range(500, 600))
+# 5xx, plus the client errors AppRadar shows as service codes.
+_DEFAULT_FAILED_REQUEST_STATUS_CODES = frozenset({401, 403, 404, *range(500, 600)})
 
 
 _installer_lock = Lock()

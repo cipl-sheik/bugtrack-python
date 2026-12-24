@@ -73,7 +73,8 @@ import bugtracking
 bugtracking.init()   # uncaught exceptions are reported automatically
 ```
 
-Only 5xx errors and uncaught exceptions are reported; 4xx responses are skipped.
+HTTP 401, 403, 404 and 5xx errors are reported, along with uncaught exceptions.
+Other 4xx responses, such as 400 validation errors, are skipped.
 Pending events are sent automatically when the process exits.
 
 For a plain ASGI app that is not Starlette/FastAPI, wrap it:
@@ -96,7 +97,7 @@ except Exception:
 
 - Events go to `BUGTRACK_URL` with the `X-BugTrack-Key` header, as plain JSON.
 - HTTP errors include `response.status`, which AppRadar shows as the service code.
-  An unhandled exception during a request is sent as `500`.
+  That includes 401, 403, 404 and 5xx. An unhandled exception during a request is sent as `500`.
 - Only error and message events are sent. Transactions, sessions, logs,
   metrics, profiles and attachments are dropped.
 - Only the outermost exception of a chained exception is reported.

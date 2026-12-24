@@ -3,7 +3,12 @@ from typing import TYPE_CHECKING
 from bugtracking._conventions.attributes import ATTRIBUTE
 
 import bugtracking
-from bugtracking.integrations import DidNotEnable, Integration, _check_minimum_version
+from bugtracking.integrations import (
+    DidNotEnable,
+    Integration,
+    _DEFAULT_FAILED_REQUEST_STATUS_CODES,
+    _check_minimum_version,
+)
 from bugtracking.integrations._wsgi_common import (
     DEFAULT_HTTP_METHODS_TO_CAPTURE,
     RequestExtractor,
@@ -18,7 +23,7 @@ from bugtracking.utils import (
 )
 
 if TYPE_CHECKING:
-    from typing import Any, Callable, Dict, Optional, Union
+    from typing import Any, Callable, Dict, Optional, Set, Union
 
     from werkzeug.datastructures import FileStorage, ImmutableMultiDict
 
@@ -56,8 +61,10 @@ class FlaskIntegration(Integration):
     def __init__(
         self,
         http_methods_to_capture: "tuple[str, ...]" = DEFAULT_HTTP_METHODS_TO_CAPTURE,
+        failed_request_status_codes: "Set[int]" = _DEFAULT_FAILED_REQUEST_STATUS_CODES,
     ) -> None:
         self.http_methods_to_capture = tuple(map(str.upper, http_methods_to_capture))
+        self.failed_request_status_codes = failed_request_status_codes
 
     @staticmethod
     def setup_once() -> None:
@@ -79,6 +86,24 @@ class FlaskIntegration(Integration):
         before_render_template.connect(_add_bugtrack_trace)
         request_started.connect(_request_started)
         got_request_exception.connect(_capture_exception)
+
+        # Flask turns abort(404), abort(403) and abort(401) into responses
+        # without sending got_request_exception, so those have to be captured here.
+        old_handle_http_exception = Flask.handle_http_exception
+
+        def bugtrack_patched_handle_http_exception(self: "Flask", e: "BaseException") -> "Any":
+            integration = bugtracking.get_client().get_integration(FlaskIntegration)
+            if integration is not None:
+                code = getattr(e, "code", None)
+                if (
+                    isinstance(code, int)
+                    and code in integration.failed_request_status_codes
+                    and not _is_routing_exception(e)
+                ):
+                    _capture_http_exception(e)
+            return old_handle_http_exception(self, e)
+
+        Flask.handle_http_exception = bugtrack_patched_handle_http_exception  # type: ignore[method-assign]
 
         old_app = Flask.__call__
 
@@ -217,6 +242,23 @@ def _capture_exception(
     )
 
     bugtracking.capture_event(event, hint=hint)
+
+
+@ensure_integration_enabled(FlaskIntegration)
+def _capture_http_exception(exception: "BaseException") -> None:
+    event, hint = event_from_exception(
+        exception,
+        mechanism={"type": "flask", "handled": True},
+    )
+    bugtracking.capture_event(event, hint=hint)
+
+
+def _is_routing_exception(exception: "BaseException") -> bool:
+    try:
+        from werkzeug.routing import RoutingException
+    except ImportError:
+        return False
+    return isinstance(exception, RoutingException)
 
 
 def _get_flask_user_properties() -> "Dict[str, str]":

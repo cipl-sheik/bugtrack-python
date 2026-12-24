@@ -1,4 +1,4 @@
-"""End-to-end: each supported framework reports 5xx errors to AppRadar ingest and skips 4xx."""
+"""End-to-end: frameworks report 401, 403, 404 and 5xx to AppRadar, and skip other 4xx."""
 
 import json
 import os
@@ -41,12 +41,12 @@ def test_flask(server):
     def boom():
         raise ValueError("flask boom")
 
-    @app.route("/missing")
-    def missing():
-        flask.abort(404)
+    @app.route("/bad")
+    def bad():
+        flask.abort(400)
 
     client = app.test_client()
-    assert client.get("/missing").status_code == 404
+    assert client.get("/bad").status_code == 400
     assert client.get("/boom").status_code == 500
 
     (event,) = _events(server)
@@ -70,12 +70,12 @@ def test_fastapi(server):
     def boom():
         raise ValueError("fastapi boom")
 
-    @app.get("/missing")
-    def missing():
-        raise fastapi.HTTPException(status_code=404)
+    @app.get("/bad")
+    def bad():
+        raise fastapi.HTTPException(status_code=400)
 
     client = TestClient(app, raise_server_exceptions=False)
-    assert client.get("/missing").status_code == 404
+    assert client.get("/bad").status_code == 400
     assert client.get("/boom").status_code == 500
 
     (event,) = _events(server)
@@ -112,16 +112,16 @@ def test_django(server, tmp_path):
     (tmp_path / "app_urls.py").write_text(
         textwrap.dedent(
             """
-            from django.http import Http404
             from django.urls import path
 
             def boom(request):
                 raise ValueError("django boom")
 
-            def missing(request):
-                raise Http404()
+            def bad(request):
+                from django.http import HttpResponseBadRequest
+                return HttpResponseBadRequest()
 
-            urlpatterns = [path("boom", boom), path("missing", missing)]
+            urlpatterns = [path("boom", boom), path("bad", bad)]
             """
         )
     )
@@ -140,7 +140,7 @@ def test_django(server, tmp_path):
             from django.test import Client
 
             c = Client(raise_request_exception=False)
-            assert c.get("/missing").status_code == 404
+            assert c.get("/bad").status_code == 400
             assert c.get("/boom").status_code == 500
             bugtracking.flush(5)
             """
@@ -155,6 +155,108 @@ def test_django(server, tmp_path):
     assert event["framework"] == "django"
     assert event["sdk"]["name"] == "ciplnew.bugtracking.python.django"
     assert event["response"]["status"] == 500
+
+
+def _statuses(events):
+    return sorted(event["response"]["status"] for event in events)
+
+
+def test_flask_reports_401_403_and_404(server):
+    flask = pytest.importorskip("flask")
+    bugtracking.init()
+    app = flask.Flask(__name__)
+
+    @app.route("/unauth")
+    def unauth():
+        flask.abort(401)
+
+    @app.route("/denied")
+    def denied():
+        flask.abort(403)
+
+    @app.route("/missing")
+    def missing():
+        flask.abort(404)
+
+    client = app.test_client()
+    assert client.get("/unauth").status_code == 401
+    assert client.get("/denied").status_code == 403
+    assert client.get("/missing").status_code == 404
+
+    assert _statuses(_events(server)) == [401, 403, 404]
+
+
+def test_fastapi_reports_401_403_and_404(server):
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    bugtracking.init()
+    app = fastapi.FastAPI()
+
+    @app.get("/unauth")
+    def unauth():
+        raise fastapi.HTTPException(status_code=401, detail="login required")
+
+    @app.get("/denied")
+    def denied():
+        raise fastapi.HTTPException(status_code=403, detail="forbidden")
+
+    @app.get("/missing")
+    def missing():
+        raise fastapi.HTTPException(status_code=404, detail="missing")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    assert client.get("/unauth").status_code == 401
+    assert client.get("/denied").status_code == 403
+    assert client.get("/missing").status_code == 404
+
+    assert _statuses(_events(server)) == [401, 403, 404]
+
+
+def test_django_reports_403_and_404(server, tmp_path):
+    pytest.importorskip("django")
+    (tmp_path / "app_urls.py").write_text(
+        textwrap.dedent(
+            """
+            from django.core.exceptions import PermissionDenied
+            from django.http import Http404
+            from django.urls import path
+
+            def denied(request):
+                raise PermissionDenied()
+
+            def missing(request):
+                raise Http404()
+
+            urlpatterns = [path("denied", denied), path("missing", missing)]
+            """
+        )
+    )
+    (tmp_path / "run.py").write_text(
+        textwrap.dedent(
+            """
+            import bugtracking
+            from django.conf import settings
+
+            settings.configure(DEBUG=False, ROOT_URLCONF="app_urls", ALLOWED_HOSTS=["*"],
+                               SECRET_KEY="x", MIDDLEWARE=[])
+            bugtracking.init()
+
+            import django
+            django.setup()
+            from django.test import Client
+
+            c = Client(raise_request_exception=False)
+            assert c.get("/denied").status_code == 403
+            assert c.get("/missing").status_code == 404
+            bugtracking.flush(5)
+            """
+        )
+    )
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(tmp_path), os.getcwd()]))
+    subprocess.run([sys.executable, str(tmp_path / "run.py")], check=True, env=env, cwd=str(tmp_path))
+
+    assert _statuses(_events(server)) == [403, 404]
 
 
 def test_plain_script_uncaught_exception(server, tmp_path):

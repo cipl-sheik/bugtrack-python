@@ -96,8 +96,8 @@ class DjangoIntegration(Integration):
     :param failed_request_status_codes: Which HTTP error responses to report to AppRadar.
         Django answers some exceptions itself instead of failing: `raise Http404` gets
         the user a 404 page, `PermissionDenied` a 403. Those are reported only if their
-        status code is in this set, which defaults to the 5xx range. Exceptions Django
-        gives up on end in a 500 and are always reported.
+        status code is in this set, which defaults to 401, 403, 404 and the 5xx range.
+        Exceptions Django gives up on end in a 500 and are always reported.
     """
 
     identifier = "django"
@@ -334,6 +334,37 @@ def _patch_drf() -> None:
                     return old_drf_initial(self, request, *args, **kwargs)
 
                 APIView.initial = bugtrack_patched_drf_initial
+
+                # DRF answers 401, 403 and 404 itself and does not re-raise them
+                # into Django's response_for_exception.
+                old_drf_handle_exception = APIView.handle_exception
+
+                def bugtrack_patched_drf_handle_exception(
+                    self: "APIView", exc: "Exception"
+                ) -> "Any":
+                    response = old_drf_handle_exception(self, exc)
+                    with capture_internal_exceptions():
+                        integration = bugtracking.get_client().get_integration(
+                            DjangoIntegration
+                        )
+                        status_code = getattr(response, "status_code", None)
+                        if (
+                            integration is not None
+                            and isinstance(status_code, int)
+                            and status_code in integration.failed_request_status_codes
+                        ):
+                            django_request = getattr(
+                                getattr(self, "request", None), "_request", None
+                            )
+                            _capture_exception(
+                                exc,
+                                django_request,
+                                handled=True,
+                                status_code=status_code,
+                            )
+                    return response
+
+                APIView.handle_exception = bugtrack_patched_drf_handle_exception
 
         with capture_internal_exceptions():
             try:
@@ -603,6 +634,7 @@ def _capture_exception(
     exc_info: "Union[BaseException, ExcInfo]",
     request: "Optional[WSGIRequest]",
     handled: bool,
+    status_code: "Optional[int]" = None,
 ) -> None:
     if request is not None:
         scope = bugtracking.get_current_scope()
@@ -612,6 +644,16 @@ def _capture_exception(
         exc_info,
         mechanism={"type": "django", "handled": handled},
     )
+    if isinstance(status_code, int):
+        contexts = event.get("contexts")
+        if not isinstance(contexts, dict):
+            contexts = {}
+            event["contexts"] = contexts
+        response = contexts.get("response")
+        if not isinstance(response, dict):
+            response = {}
+            contexts["response"] = response
+        response["status_code"] = status_code
     bugtracking.capture_event(event, hint=hint)
 
 
@@ -665,7 +707,7 @@ def _patch_response_for_exception() -> None:
         if not getattr(request, "_bugtrack_exception_reported", False):
             status_code = getattr(response, "status_code", None)
             if status_code in integration.failed_request_status_codes:
-                _capture_exception(exc, request, handled=True)
+                _capture_exception(exc, request, handled=True, status_code=status_code)
 
         return response
 

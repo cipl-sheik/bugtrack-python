@@ -433,7 +433,9 @@ def test_custom_error_handler_request_context(
     content, status, headers = unpack_werkzeug_response(client.post("/404"))
     assert status.lower() == "404 not found"
 
-    (event,) = (item.payload for item in items)
+    events = [item.payload for item in items]
+    message_events = [event for event in events if event.get("message") == "not found"]
+    (event,) = message_events
 
     assert event["message"] == "not found"
     assert event["level"] == "error"
@@ -862,9 +864,9 @@ def test_segment_name(
         spans[2]["attributes"][ATTRIBUTE.SENTRY_SEGMENT_NAME_SOURCE] == expected_source
     )
 
-    (event,) = (item.payload for item in items if item.type == "event")
-
-    assert event["transaction"] == expected_transaction
+    events = [item.payload for item in items if item.type == "event"]
+    assert events
+    assert all(event["transaction"] == expected_transaction for event in events)
 
 
 @pytest.mark.parametrize(
@@ -891,9 +893,9 @@ def test_segment_name_tracing_disabled(
     content, status, headers = unpack_werkzeug_response(client.get(client_url))
     assert content == expected_response
 
-    (event,) = (item.payload for item in items if item.type == "event")
-
-    assert event["transaction"] == expected_transaction
+    events = [item.payload for item in items if item.type == "event"]
+    assert events
+    assert all(event["transaction"] == expected_transaction for event in events)
 
 
 def test_http_route(
@@ -1356,10 +1358,9 @@ def test_does_not_capture_403(
 @pytest.mark.parametrize(
     ("integration_kwargs", "endpoint", "status", "expected_type"),
     (
-        # Django only turns exceptions into 4xx responses, so with the default
-        # (the 5xx range) none of them are reported
-        ({}, "permission_denied_exc", "403 forbidden", None),
-        ({}, "http404_exc", "404 not found", None),
+        # The default reports 403 and 404 as well as the 5xx range.
+        ({}, "permission_denied_exc", "403 forbidden", "PermissionDenied"),
+        ({}, "http404_exc", "404 not found", "Http404"),
         (
             {"failed_request_status_codes": set()},
             "permission_denied_exc",

@@ -919,7 +919,7 @@ async def test_user_identity_error_event_data_collection(
 @pytest.mark.parametrize(
     ("integration_kwargs", "expected_type"),
     (
-        ({}, None),
+        ({}, "PermissionDenied"),
         ({"failed_request_status_codes": {403, *range(500, 600)}}, "PermissionDenied"),
     ),
 )

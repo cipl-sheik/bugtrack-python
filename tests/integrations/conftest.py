@@ -28,6 +28,9 @@ parametrize_test_configurable_status_codes = pytest.mark.parametrize(
     (
         (None, 500, True),
         (None, 400, False),
+        (None, 401, True),
+        (None, 403, True),
+        (None, 404, True),
         ({500, 501}, 500, True),
         ({500, 501}, 401, False),
         ({*range(400, 500)}, 401, True),
