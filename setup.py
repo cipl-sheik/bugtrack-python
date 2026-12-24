@@ -18,7 +18,7 @@ def get_file_text(file_name):
 
 setup(
     name="ciplnew-bugtracking",
-    version="3.1.0",
+    version="3.1.1",
     author="CIPL",
     url="https://appradar.colanapps.in",
     description="Python SDK for AppRadar bug tracking",

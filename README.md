@@ -95,6 +95,8 @@ except Exception:
 ## What this package sends
 
 - Events go to `BUGTRACK_URL` with the `X-BugTrack-Key` header, as plain JSON.
+- HTTP errors include `response.status`, which AppRadar shows as the service code.
+  An unhandled exception during a request is sent as `500`.
 - Only error and message events are sent. Transactions, sessions, logs,
   metrics, profiles and attachments are dropped.
 - Only the outermost exception of a chained exception is reported.

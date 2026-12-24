@@ -56,6 +56,7 @@ def test_flask(server):
     assert event["framework"] == "flask"
     assert event["sdk"]["name"] == "ciplnew.bugtracking.python.flask"
     assert event["request"]["url"].endswith("/boom")
+    assert event["response"]["status"] == 500
 
 
 def test_fastapi(server):
@@ -83,6 +84,26 @@ def test_fastapi(server):
     assert event["framework"] == "fastapi"
     assert event["sdk"]["name"] == "ciplnew.bugtracking.python.fastapi"
     assert event["request"]["url"].endswith("/boom")
+    assert event["response"]["status"] == 500
+
+
+def test_fastapi_http_exception_keeps_its_status(server):
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    bugtracking.init()
+    app = fastapi.FastAPI()
+
+    @app.get("/broken")
+    def broken():
+        raise fastapi.HTTPException(status_code=500, detail="Failed to open stream")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    assert client.get("/broken").status_code == 500
+
+    (event,) = _events(server)
+    assert event["exception"]["type"] == "HTTPException"
+    assert event["response"]["status"] == 500
 
 
 def test_django(server, tmp_path):
@@ -133,6 +154,7 @@ def test_django(server, tmp_path):
     assert event["exception"]["message"] == "django boom"
     assert event["framework"] == "django"
     assert event["sdk"]["name"] == "ciplnew.bugtracking.python.django"
+    assert event["response"]["status"] == 500
 
 
 def test_plain_script_uncaught_exception(server, tmp_path):
@@ -157,6 +179,7 @@ def test_plain_script_uncaught_exception(server, tmp_path):
     assert event["exception"]["type"] == "RuntimeError"
     assert event["exception"]["function"] == "job"
     assert event["level"] in ("error", "fatal")
+    assert "response" not in event
     # Framework packages are installed in the test environment, but a plain
     # script is not a framework app.
     assert "framework" not in event

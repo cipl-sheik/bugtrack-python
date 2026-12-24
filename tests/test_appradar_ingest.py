@@ -96,6 +96,22 @@ def test_exception_is_sent_as_ingest_json(server):
     assert body["stacktrace"][0]["context_line"].strip() == "return 1 / 0"
 
 
+def test_http_status_is_sent_as_service_code():
+    from bugtracking._ingest import attach_http_status, event_to_ingest
+
+    class HTTPError(Exception):
+        status_code = 503
+
+    event = attach_http_status(
+        {"exception": {"values": [{"type": "HTTPError", "value": "down"}]}, "request": {"url": "http://app/"}},
+        {"exc_info": (HTTPError, HTTPError("down"), None)},
+    )
+    assert event_to_ingest(event)["response"]["status"] == 503
+
+    plain = attach_http_status({"exception": {"values": [{"type": "RuntimeError", "value": "x"}]}})
+    assert "response" not in event_to_ingest(plain)
+
+
 def test_message_event(server):
     _init(server)
     bugtracking.capture_message("hello world", level="warning")

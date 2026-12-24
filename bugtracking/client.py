@@ -12,7 +12,7 @@ from bugtracking._compat import check_uwsgi_thread_support
 from bugtracking._log_batcher import LogBatcher
 from bugtracking._metrics_batcher import MetricsBatcher
 from bugtracking._span_batcher import SpanBatcher
-from bugtracking._ingest import dsn_from_url
+from bugtracking._ingest import attach_http_status, dsn_from_url
 from bugtracking.consts import (
     DEFAULT_MAX_VALUE_LENGTH,
     DEFAULT_OPTIONS,
@@ -593,6 +593,9 @@ class _Client(BaseClient):
                     )
 
             event = new_event
+
+        if event is not None and not is_checkin:
+            event = attach_http_status(event, hint)
 
         return event
 
