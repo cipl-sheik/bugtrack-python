@@ -93,12 +93,37 @@ except Exception:
     bugtracking.capture_exception()
 ```
 
+## Performance
+
+Performance tracking is off until you set a sample rate. With one set, each
+sampled request or task is sent to AppRadar's Performance page with its
+duration, HTTP method and status, and the spans inside it (database queries,
+outgoing HTTP calls).
+
+```python
+bugtracking.init(traces_sample_rate=0.2)   # busy app: 1 request in 5
+bugtracking.init(traces_sample_rate=1.0)   # low-traffic app: every request
+```
+
+Use `traces_sampler` instead to decide per request, for example to skip health
+checks. Timings are collected in memory and sent by the same background worker
+as errors, so a slow or unreachable AppRadar does not delay your requests.
+
+For code outside a web request (scripts, workers, cron jobs), wrap the work:
+
+```python
+with bugtracking.start_span(name="nightly-report"):
+    build_report()
+```
+
 ## What this package sends
 
 - Events go to `BUGTRACK_URL` with the `X-BugTrack-Key` header, as plain JSON.
 - HTTP errors include `response.status`, which AppRadar shows as the service code.
   That includes 401, 403, 404 and 5xx. An unhandled exception during a request is sent as `500`.
-- Only error and message events are sent. Transactions, sessions, logs,
+- Error and message events are sent. With `traces_sample_rate` or
+  `traces_sampler` set, traces go to `/api/v1/performance/transactions` on the
+  same host, one request per transaction with up to 200 spans. Sessions, logs,
   metrics, profiles and attachments are dropped.
 - Only the outermost exception of a chained exception is reported.
 - Events are trimmed to AppRadar's ingest limits (2 MB body, 2000-character

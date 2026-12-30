@@ -232,6 +232,8 @@ class Item:
             return "span"
         elif ty == "event":
             return "error"
+        elif ty == "transaction":
+            return "transaction"
         elif ty == "log":
             return "log_item"
         elif ty == "trace_metric":

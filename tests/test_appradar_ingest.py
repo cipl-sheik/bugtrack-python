@@ -158,13 +158,14 @@ def test_limits_are_enforced(server):
     assert body["stacktrace"][0]["function"] == "recurse"
 
 
-def test_transactions_and_sessions_are_not_sent(server):
+def test_traces_and_sessions_are_not_sent_to_ingest(server):
     _init(server, traces_sample_rate=1.0)
     with bugtracking.start_span(name="work"):
         pass
     _flush()
     assert server.ingest() == []
-    assert all(r["path"] == "/api/v1/ingest" for r in server.requests)
+    # The trace goes to the performance endpoint, see test_appradar_performance.py.
+    assert [r["path"] for r in server.requests] == ["/api/v1/performance/transactions"]
 
 
 def test_prefix_secret_dsn_rebuilds_full_key(server):

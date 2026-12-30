@@ -20,6 +20,7 @@ class EndpointType(Enum):
     """
 
     ENVELOPE = "envelope"
+    PERFORMANCE = "performance/transactions"
     OTLP_TRACES = "integration/otlp/v1/traces"
 
 
