@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Performance: with `traces_sample_rate` or `traces_sampler` set, traces are
+  sent to AppRadar's `/api/v1/performance/transactions`. Tracing stays off by
+  default.
+
 ## 3.1.2
 
 - HTTP 401, 403 and 404 are reported, with `response.status` set to that code.

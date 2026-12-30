@@ -1,10 +1,13 @@
-"""Convert AppRadar protocol events into the AppRadar `POST /api/v1/ingest` payload.
+"""Convert AppRadar protocol events into the AppRadar `POST /api/v1/ingest` payload,
+and traces into the `POST /api/v1/performance/transactions` payload.
 
-The limits mirror the backend's `services.DefaultIngestLimits()`. Payloads are
-trimmed here so the SDK decides what is dropped from an oversize event.
+The limits mirror the backend's `services.DefaultIngestLimits()` and the
+constants in its `perf_ingest_request.go`. Payloads are trimmed here so the SDK
+decides what is dropped from an oversize event.
 """
 
 import json
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -20,6 +23,25 @@ MAX_CONTEXT_LINES_PER_SIDE = 32
 MAX_BREADCRUMB_ITEMS = 100
 MAX_TAG_ENTRIES = 64
 MAX_JSON_FIELD_BYTES = 256 * 1024
+
+MAX_PERF_SPANS = 200
+MAX_PERF_ID = 64
+MAX_PERF_SPAN_ID = 32
+MAX_PERF_NAME = 255
+MAX_PERF_OP = 80
+MAX_PERF_DESCRIPTION = 500
+MAX_PERF_SPAN_STATUS = 40
+
+# Span attributes repeated on every streamed span. They are left out of a span's
+# `data`: the transaction already carries them, or they describe the SDK.
+_SPAN_DATA_SKIP_PREFIXES = (
+    "bugtrack.",
+    "process.runtime.",
+    "thread.",
+    "server.address",
+    "user.",
+    "user_agent.",
+)
 
 _FRAME_KEYS = (
     "filename",
@@ -117,6 +139,228 @@ def event_to_ingest(event: "Event") -> "Dict[str, Any]":
 
     payload = {k: v for k, v in payload.items() if v not in (None, [], {}, "")}
     return _fit_body(payload)
+
+
+def transaction_to_ingest(event: "Any") -> "Optional[Dict[str, Any]]":
+    """Build the performance payload for a transaction event (a dict).
+
+    Returns None when the trace id, the transaction id or the name is missing:
+    the backend rejects such a payload, so it is not sent.
+    """
+    contexts = event.get("contexts")
+    if not isinstance(contexts, dict):
+        contexts = {}
+    trace = contexts.get("trace")
+    if not isinstance(trace, dict):
+        trace = {}
+
+    fallback_id = str(event.get("event_id") or "").replace("-", "")
+    trace_id = str(trace.get("trace_id") or fallback_id).strip()
+    transaction_id = str(trace.get("span_id") or fallback_id).strip()
+    name = str(event.get("transaction") or "").strip()
+    if not trace_id or not transaction_id or not name:
+        return None
+    if len(trace_id) > MAX_PERF_ID or len(transaction_id) > MAX_PERF_ID:
+        return None
+
+    started = _to_datetime(event.get("start_timestamp"))
+    ended = _to_datetime(event.get("timestamp"))
+    request = event.get("request")
+
+    payload: "Dict[str, Any]" = {
+        "trace_id": trace_id,
+        "transaction_id": transaction_id,
+        "transaction_name": _clip(name, MAX_PERF_NAME),
+        "operation": _clip(str(trace.get("op") or ""), MAX_PERF_OP),
+        "duration_ms": _duration_ms(started, ended),
+        "status": str(trace.get("status") or "ok"),
+        "environment": event.get("environment"),
+        "release": event.get("release"),
+        "http_method": request.get("method") if isinstance(request, dict) else None,
+        "http_status_code": _as_http_status(contexts.get("response")),
+        "measurements": event.get("measurements"),
+        "tags": _limit_tags(event.get("tags")),
+        "started_at": _iso(started),
+        "ended_at": _iso(ended),
+        "spans": _perf_spans(event.get("spans")),
+    }
+    payload = {k: v for k, v in payload.items() if v not in (None, [], {}, "")}
+    return _fit_perf_body(payload)
+
+
+def spans_to_ingest(batch: "Any") -> "List[Dict[str, Any]]":
+    """Build performance payloads from one batch of streamed spans.
+
+    The SDK streams spans instead of sending transaction events. A segment span
+    is the root of a request or task, so each one becomes a transaction, and
+    the other spans of the batch that belong to it become its spans. A span
+    whose segment is not in the batch (it was flushed before the segment
+    ended) has no transaction to attach to and is left out.
+    """
+    items = batch.get("items") if isinstance(batch, dict) else None
+    if not isinstance(items, list):
+        return []
+    items = [item for item in items if isinstance(item, dict)]
+
+    payloads = []
+    for segment in items:
+        if not segment.get("is_segment"):
+            continue
+        attrs = _span_attributes(segment)
+        children = []
+        for span in items:
+            if span is segment or span.get("is_segment"):
+                continue
+            segment_id = _span_attributes(span).get("bugtrack.segment.id")
+            if segment_id is None:
+                if span.get("trace_id") != segment.get("trace_id"):
+                    continue
+            elif segment_id != segment.get("span_id"):
+                continue
+            span_attrs = _span_attributes(span)
+            children.append(
+                {
+                    "span_id": span.get("span_id"),
+                    "parent_span_id": span.get("parent_span_id"),
+                    "op": span_attrs.get("bugtrack.op"),
+                    "description": span.get("name"),
+                    "status": span.get("status"),
+                    "start_timestamp": span.get("start_timestamp"),
+                    "timestamp": span.get("end_timestamp"),
+                    "data": {
+                        k: v
+                        for k, v in span_attrs.items()
+                        if not k.startswith(_SPAN_DATA_SKIP_PREFIXES)
+                    },
+                }
+            )
+
+        # A streamed span is only "ok" or "error", and a 4xx response marks it
+        # "error". AppRadar's failure rate counts server failures, not requests
+        # the caller got wrong, so a 4xx is reported as ok with its status code.
+        status = segment.get("status")
+        http_status = _as_http_status(attrs.get("http.response.status_code"))
+        if http_status is not None and 400 <= http_status < 500:
+            status = "ok"
+
+        payload = transaction_to_ingest(
+            {
+                "transaction": segment.get("name"),
+                "contexts": {
+                    "trace": {
+                        "trace_id": segment.get("trace_id"),
+                        "span_id": segment.get("span_id"),
+                        "op": attrs.get("bugtrack.op"),
+                        "status": status,
+                    },
+                    "response": {
+                        "status_code": attrs.get("http.response.status_code")
+                    },
+                },
+                "request": {"method": attrs.get("http.request.method")},
+                "environment": attrs.get("bugtrack.environment"),
+                "release": attrs.get("bugtrack.release"),
+                "start_timestamp": segment.get("start_timestamp"),
+                "timestamp": segment.get("end_timestamp"),
+                "spans": children,
+            }
+        )
+        if payload is not None:
+            payloads.append(payload)
+    return payloads
+
+
+def _span_attributes(span: "Dict[str, Any]") -> "Dict[str, Any]":
+    """Attributes of a streamed span as plain values (`{"value": v, "type": t}` unwrapped)."""
+    attributes = span.get("attributes")
+    if not isinstance(attributes, dict):
+        return {}
+    return {
+        k: v["value"] if isinstance(v, dict) and "value" in v else v
+        for k, v in attributes.items()
+    }
+
+
+def _perf_spans(spans: "Any") -> "List[Dict[str, Any]]":
+    out: "List[Dict[str, Any]]" = []
+    if not isinstance(spans, list):
+        return out
+    for span in spans:
+        if len(out) >= MAX_PERF_SPANS:
+            break
+        if not isinstance(span, dict):
+            continue
+        span_id = str(span.get("span_id") or "").strip()
+        if not span_id or len(span_id) > MAX_PERF_SPAN_ID:
+            continue
+        parent_id = str(span.get("parent_span_id") or "").strip()
+        started = _to_datetime(span.get("start_timestamp"))
+        ended = _to_datetime(span.get("timestamp"))
+        item = {
+            "span_id": span_id,
+            "parent_span_id": parent_id if len(parent_id) <= MAX_PERF_SPAN_ID else None,
+            "operation": _clip(str(span.get("op") or "").strip(), MAX_PERF_OP) or "span",
+            "description": _clip(str(span.get("description") or "").strip(), MAX_PERF_DESCRIPTION),
+            "duration_ms": _duration_ms(started, ended),
+            "status": _clip(str(span.get("status") or "ok"), MAX_PERF_SPAN_STATUS),
+            "data": span.get("data"),
+            "started_at": _iso(started),
+            "ended_at": _iso(ended),
+        }
+        out.append({k: v for k, v in item.items() if v not in (None, [], {}, "")})
+    return out
+
+
+def _to_datetime(value: "Any") -> "Optional[datetime]":
+    """Accept epoch seconds, a datetime or an ISO string; naive values are UTC."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value, timezone.utc)
+        if isinstance(value, str):
+            text = value.strip()
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            value = datetime.fromisoformat(text)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _iso(value: "Optional[datetime]") -> "Optional[str]":
+    return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if value is not None else None
+
+
+def _duration_ms(started: "Optional[datetime]", ended: "Optional[datetime]") -> "Optional[int]":
+    if started is None or ended is None:
+        return None
+    return max(0, int(round((ended - started).total_seconds() * 1000)))
+
+
+def _clip(value: str, limit: int) -> str:
+    """Cut to `limit` UTF-8 bytes, which is how the backend measures length."""
+    raw = value.encode("utf-8")
+    if len(raw) <= limit:
+        return value
+    return raw[:limit].decode("utf-8", "ignore")
+
+
+def _fit_perf_body(payload: "Dict[str, Any]") -> "Dict[str, Any]":
+    """Drop detail until the body fits the request limit; the timing is kept."""
+    if _json_size(payload) <= MAX_REQUEST_BODY_BYTES:
+        return payload
+    for span in payload.get("spans", []):
+        span.pop("data", None)
+    for field in ("spans", "measurements", "tags"):
+        if _json_size(payload) <= MAX_REQUEST_BODY_BYTES:
+            break
+        payload.pop(field, None)
+    return payload
 
 
 def serialize(payload: "Dict[str, Any]") -> bytes:

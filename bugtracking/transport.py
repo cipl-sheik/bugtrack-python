@@ -47,7 +47,12 @@ from typing import TYPE_CHECKING, Dict, List
 import certifi
 import urllib3
 
-from bugtracking._ingest import api_key_from_dsn, event_to_ingest
+from bugtracking._ingest import (
+    api_key_from_dsn,
+    event_to_ingest,
+    spans_to_ingest,
+    transaction_to_ingest,
+)
 from bugtracking._ingest import serialize as serialize_ingest
 from bugtracking.consts import VERSION, EndpointType
 from bugtracking.envelope import Envelope, Item, PayloadRef
@@ -461,40 +466,68 @@ class HttpTransportCore(Transport):
 
     def _prepare_envelope(
         self: "Self", envelope: "Envelope"
-    ) -> "Optional[Tuple[Envelope, io.BytesIO, Dict[str, str]]]":
-        # AppRadar ingest accepts one error event per request. Every other item
-        # type (transactions, sessions, logs, attachments, ...) has no endpoint
-        # there and is dropped.
-        new_items = []
+    ) -> "List[Tuple[Envelope, io.BytesIO, Dict[str, str], EndpointType]]":
+        """Turn an envelope into the requests AppRadar accepts.
+
+        Error events go to the ingest endpoint, one event per request and one
+        event per envelope. Traces go to the performance endpoint, one
+        transaction per request: a `span` item (the batches this SDK streams)
+        holds one transaction per segment span, a `transaction` item holds one.
+        Every other item type (sessions, logs, attachments, ...) has no endpoint
+        and is dropped.
+        """
+        requests: "List[Tuple[Envelope, io.BytesIO, Dict[str, str], EndpointType]]" = []
+        has_event = False
+
         for item in envelope.items:
-            if item.type != "event" or item.get_event() is None:
+            if item.type not in ("event", "transaction", "span"):
+                continue
+            event = item.get_event()
+            if item.type == "event" and (has_event or event is None):
                 continue
             if self._check_disabled(item.data_category):
                 self.on_dropped_event("self_rate_limits")
                 self.record_lost_event("ratelimit_backoff", item=item)
-            else:
-                new_items.append(item)
+                continue
 
-        if not new_items:
-            return None
+            payloads: "List[Dict[str, Any]]" = []
+            # A payload that cannot be converted is skipped, the rest still go.
+            with capture_internal_exceptions():
+                if event is not None:
+                    has_event = True
+                    endpoint_type = EndpointType.ENVELOPE
+                    payloads = [event_to_ingest(event)]
+                else:
+                    endpoint_type = EndpointType.PERFORMANCE
+                    data = item.payload.json
+                    if data is None:
+                        data = json.loads(item.get_bytes())
+                    if item.type == "span":
+                        payloads = spans_to_ingest(data)
+                    else:
+                        transaction = transaction_to_ingest(data)
+                        payloads = [transaction] if transaction is not None else []
 
-        # Since we're modifying the envelope here make a copy so that others
-        # that hold references do not see their envelope modified.
-        envelope = Envelope(headers=envelope.headers, items=new_items[:1])
-        event = new_items[0].get_event()
-        assert event is not None
-        body = io.BytesIO(serialize_ingest(event_to_ingest(event)))
+            for payload in payloads:
+                logger.debug(
+                    "Sending %s [%s] to %s",
+                    item.type,
+                    payload.get("event_id") or payload.get("transaction_id"),
+                    self._auth.get_api_url(endpoint_type),
+                )
+                requests.append(
+                    (
+                        # A copy holding only this item, so that a failed
+                        # request is counted against the right item and others
+                        # that hold the envelope do not see it modified.
+                        Envelope(headers=envelope.headers, items=[item]),
+                        io.BytesIO(serialize_ingest(payload)),
+                        {"Content-Type": "application/json"},
+                        endpoint_type,
+                    )
+                )
 
-        assert self.parsed_dsn is not None
-        logger.debug(
-            "Sending event [%s] project:%s host:%s",
-            event.get("event_id"),
-            self.parsed_dsn.project_id,
-            self.parsed_dsn.host,
-        )
-
-        headers: "Dict[str, str]" = {"Content-Type": "application/json"}
-        return envelope, body, headers
+        return requests
 
     def _serialize_envelope(
         self: "Self", envelope: "Envelope"
@@ -629,25 +662,22 @@ class BaseHttpTransport(HttpTransportCore):
     """The base HTTP transport (synchronous)."""
 
     def _send_envelope(self: "Self", envelope: "Envelope") -> None:
-        _prepared_envelope = self._prepare_envelope(envelope)
-        if _prepared_envelope is not None:
-            envelope, body, headers = _prepared_envelope
-            self._send_request(
-                body.getvalue(),
-                headers=headers,
-                endpoint_type=EndpointType.ENVELOPE,
-                envelope=envelope,
-            )
-            if headers.get("Content-Encoding") != self._compression_algo:
-                # AppRadar rejected the encoding and _handle_response switched to gzip.
-                _, body = self._serialize_envelope(envelope)
-                headers["Content-Encoding"] = "gzip"
+        failure = None
+        for item_envelope, body, headers, endpoint_type in self._prepare_envelope(
+            envelope
+        ):
+            # One failed request must not stop the others of the same envelope.
+            try:
                 self._send_request(
                     body.getvalue(),
                     headers=headers,
-                    endpoint_type=EndpointType.ENVELOPE,
-                    envelope=envelope,
+                    endpoint_type=endpoint_type,
+                    envelope=item_envelope,
                 )
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
+            raise failure
         return None
 
     def _send_request(
@@ -828,25 +858,22 @@ class AsyncHttpTransport(HttpTransportCore):
         return _get_httpcore_header_value(response, header)
 
     async def _send_envelope(self: "Self", envelope: "Envelope") -> None:
-        _prepared_envelope = self._prepare_envelope(envelope)
-        if _prepared_envelope is not None:
-            envelope, body, headers = _prepared_envelope
-            await self._send_request(
-                body.getvalue(),
-                headers=headers,
-                endpoint_type=EndpointType.ENVELOPE,
-                envelope=envelope,
-            )
-            if headers.get("Content-Encoding") != self._compression_algo:
-                # AppRadar rejected the encoding and _handle_response switched to gzip.
-                _, body = self._serialize_envelope(envelope)
-                headers["Content-Encoding"] = "gzip"
+        failure = None
+        for item_envelope, body, headers, endpoint_type in self._prepare_envelope(
+            envelope
+        ):
+            # One failed request must not stop the others of the same envelope.
+            try:
                 await self._send_request(
                     body.getvalue(),
                     headers=headers,
-                    endpoint_type=EndpointType.ENVELOPE,
-                    envelope=envelope,
+                    endpoint_type=endpoint_type,
+                    envelope=item_envelope,
                 )
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
+            raise failure
         return None
 
     async def _send_request(

@@ -398,6 +398,7 @@ if TYPE_CHECKING:
     EventDataCategory = Literal[
         "default",
         "error",
+        "transaction",
         "crash",
         "security",
         "attachment",

@@ -431,6 +431,20 @@ class Auth:
             if self.ingest_url:
                 return self.ingest_url
             return "%s://%s%sapi/v1/ingest" % (self.scheme, self.host, self.path)
+        if type == EndpointType.PERFORMANCE:
+            if self.ingest_url:
+                # BUGTRACK_URL names the ingest endpoint; performance lives
+                # on the same origin.
+                parts = urlsplit(self.ingest_url)
+                return "%s://%s/api/v1/performance/transactions" % (
+                    parts.scheme,
+                    parts.netloc,
+                )
+            return "%s://%s%sapi/v1/performance/transactions" % (
+                self.scheme,
+                self.host,
+                self.path,
+            )
         return "%s://%s%sapi/%s/%s/" % (
             self.scheme,
             self.host,
