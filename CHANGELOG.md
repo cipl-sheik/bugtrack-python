@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.2.0
 
 - Performance: with `traces_sample_rate` or `traces_sampler` set, traces are
   sent to AppRadar's `/api/v1/performance/transactions`. Tracing stays off by
